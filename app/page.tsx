@@ -1,6 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  forwardRef,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import {
   createClient,
   type Session,
@@ -9,12 +17,62 @@ import {
 } from "@supabase/supabase-js";
 import {
   AnimatePresence,
+  LayoutGroup,
   motion,
   useReducedMotion,
+  type Transition,
 } from "framer-motion";
 
 const RENT_TIERS = [2500, 3000, 5000] as const;
-const APPLE_EASE = [0.22, 1, 0.36, 1] as const;
+
+/** Smooth card expand/collapse and list reflow — soft deceleration, no hard stop. */
+const APPLE_FLUID = {
+  type: "spring",
+  stiffness: 300,
+  damping: 32,
+  mass: 0.9,
+} as const satisfies Transition;
+
+/** Tab pills, chevrons, and press rebounds. */
+const APPLE_SNAPPY = {
+  type: "spring",
+  stiffness: 460,
+  damping: 34,
+  mass: 0.8,
+} as const satisfies Transition;
+
+/** Pop-ups, sheets, and success modal. */
+const APPLE_MODAL = {
+  type: "spring",
+  stiffness: 320,
+  damping: 28,
+  mass: 0.95,
+} as const satisfies Transition;
+
+type HapticType =
+  | "selection"
+  | "light"
+  | "medium"
+  | "success"
+  | "warning"
+  | "error";
+
+const HAPTIC_PATTERNS: Record<HapticType, number | number[]> = {
+  selection: 8,
+  light: 12,
+  medium: 20,
+  success: [15, 45, 25],
+  warning: [35, 50, 35],
+  error: [90, 45, 140],
+};
+
+function triggerHaptic(type: HapticType) {
+  try {
+    navigator.vibrate?.(HAPTIC_PATTERNS[type]);
+  } catch {
+    // iOS Safari and unsupported browsers ignore vibration safely.
+  }
+}
 const UNIT_STATUSES = ["Occupied", "Vacant", "Maintenance"] as const;
 const PAYMENT_STATUSES = ["Paid", "Partial", "Unpaid"] as const;
 const PAYMENT_METHODS = ["Cash", "GCash"] as const;
@@ -29,13 +87,59 @@ const ELECTRICITY_RATE_DISMISSED_KEY =
 const ALERT_SUFFIX_ENABLED = true;
 const ALERT_SUFFIXES = [
   ", Renzo.",
-  ", retard.",
-  ", rabbit.",
-  ", yot.",
   ", dumbass.",
+  ", yot.",
+  ", midget.",
+  ", procrastinator.",
+  ", dickhead.",
+  ", you mentally challenged individual.",
+  ", beggar.",
+  ", cunt.",
+  ", retard.",
+  ", mihay.",
+  ", mata.",
 ] as const;
-const ALERT_SUFFIX_PATTERN =
-  /(?:,\s*(?:Renzo|retard|rabbit|yot|dumbass))\.?\s*$/iu;
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const ALERT_SUFFIX_PATTERN = new RegExp(
+  `(?:${ALERT_SUFFIXES.map((suffix) => escapeRegExp(suffix)).join("|")})$`,
+  "iu",
+);
+
+function stripAlertSuffixes(message: string) {
+  let text = message.replace(ALERT_SUFFIX_PATTERN, "").trimEnd();
+  // Also drop a trailing period/exclamation left on the base copy.
+  text = text.replace(/[.!]+\s*$/u, "").trimEnd();
+  return text;
+}
+
+function messageAlreadyHasAlertSuffix(message: string) {
+  return ALERT_SUFFIX_PATTERN.test(message.trimEnd());
+}
+
+function pickRandomAlertSuffix() {
+  const index = Math.floor(Math.random() * ALERT_SUFFIXES.length);
+  return ALERT_SUFFIXES[index] ?? ALERT_SUFFIXES[0];
+}
+
+function formatAlert(message: string) {
+  // Already locked in (e.g. formatted when set into state) — do not re-roll.
+  if (messageAlreadyHasAlertSuffix(message)) {
+    return message;
+  }
+
+  const trimmed = stripAlertSuffixes(message);
+  if (!trimmed) {
+    return message;
+  }
+  if (!ALERT_SUFFIX_ENABLED) {
+    return `${trimmed}.`;
+  }
+  return `${trimmed}${pickRandomAlertSuffix()}`;
+}
 const MONTH_NAMES = [
   "January",
   "February",
@@ -178,26 +282,6 @@ function asBalance(value: unknown) {
   return Number.isFinite(amount) ? amount : 0;
 }
 
-function formatAlert(message: string) {
-  // Strip trailing period(s) and any prior silly suffix so we never double-append.
-  const trimmed = message
-    .replace(ALERT_SUFFIX_PATTERN, "")
-    .replace(/\.+\s*$/u, "")
-    .trimEnd();
-  if (!trimmed) {
-    return message;
-  }
-  if (!ALERT_SUFFIX_ENABLED) {
-    return `${trimmed}.`;
-  }
-  let hash = 0;
-  for (let index = 0; index < trimmed.length; index += 1) {
-    hash =
-      (hash + trimmed.charCodeAt(index) * (index + 1)) % ALERT_SUFFIXES.length;
-  }
-  return `${trimmed}${ALERT_SUFFIXES[hash] ?? ALERT_SUFFIXES[0]}`;
-}
-
 function readingToInput(value: unknown) {
   if (value === null || value === undefined || value === "") {
     return "";
@@ -210,13 +294,125 @@ function moneyToInput(value: unknown) {
   return readingToInput(value);
 }
 
+function getManilaDateParts(date: Date) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Manila",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+  }).formatToParts(date);
+
+  const year = Number(parts.find((part) => part.type === "year")?.value);
+  const month = Number(parts.find((part) => part.type === "month")?.value);
+  const day = Number(parts.find((part) => part.type === "day")?.value);
+
+  return {
+    year: Number.isFinite(year) ? year : date.getFullYear(),
+    // 0-indexed month to match MONTH_NAMES
+    monthIndex: Number.isFinite(month) ? month - 1 : date.getMonth(),
+    day: Number.isFinite(day) ? day : date.getDate(),
+  };
+}
+
+function formatBillingPeriodRange(
+  startMonthIndex: number,
+  startYear: number,
+  endMonthIndex: number,
+  endYear: number,
+) {
+  if (startYear === endYear) {
+    return `${MONTH_NAMES[startMonthIndex]} - ${MONTH_NAMES[endMonthIndex]} ${endYear}`;
+  }
+  return `${MONTH_NAMES[startMonthIndex]} ${startYear} - ${MONTH_NAMES[endMonthIndex]} ${endYear}`;
+}
+
+/** Expected active period from calendar date (Asia/Manila). Rolls on the 10th. */
+function getExpectedBillingPeriod(date: Date) {
+  const { year, monthIndex, day } = getManilaDateParts(date);
+
+  if (day < 10) {
+    const startMonthIndex = (monthIndex - 1 + 12) % 12;
+    const startYear = monthIndex === 0 ? year - 1 : year;
+    return formatBillingPeriodRange(
+      startMonthIndex,
+      startYear,
+      monthIndex,
+      year,
+    );
+  }
+
+  const endMonthIndex = (monthIndex + 1) % 12;
+  const endYear = monthIndex === 11 ? year + 1 : year;
+  return formatBillingPeriodRange(monthIndex, year, endMonthIndex, endYear);
+}
+
+function parseBillingPeriodStart(
+  period: string,
+): { year: number; monthIndex: number } | null {
+  const trimmed = period.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const dual =
+    /^([A-Za-z]+)\s+(\d{4})\s*-\s*([A-Za-z]+)\s+(\d{4})$/.exec(trimmed);
+  if (dual) {
+    const monthIndex = MONTH_NAMES.findIndex(
+      (month) => month.toLowerCase() === dual[1].toLowerCase(),
+    );
+    const year = Number(dual[2]);
+    if (monthIndex < 0 || !Number.isFinite(year)) {
+      return null;
+    }
+    return { year, monthIndex };
+  }
+
+  const single = /^([A-Za-z]+)\s*-\s*([A-Za-z]+)\s+(\d{4})$/.exec(trimmed);
+  if (!single) {
+    return null;
+  }
+
+  const startMonthIndex = MONTH_NAMES.findIndex(
+    (month) => month.toLowerCase() === single[1].toLowerCase(),
+  );
+  const endMonthIndex = MONTH_NAMES.findIndex(
+    (month) => month.toLowerCase() === single[2].toLowerCase(),
+  );
+  const endYear = Number(single[3]);
+  if (
+    startMonthIndex < 0 ||
+    endMonthIndex < 0 ||
+    !Number.isFinite(endYear)
+  ) {
+    return null;
+  }
+
+  // Single trailing year is the end month's year; start year is prior when wrap.
+  const year =
+    startMonthIndex > endMonthIndex ? endYear - 1 : endYear;
+  return { year, monthIndex: startMonthIndex };
+}
+
+/** True when stored period's start is before expected — only advance forward. */
+function isPeriodBehind(storedPeriod: string, expectedPeriod: string) {
+  const expected = parseBillingPeriodStart(expectedPeriod);
+  if (!expected) {
+    return false;
+  }
+
+  const stored = parseBillingPeriodStart(storedPeriod);
+  if (!stored) {
+    return true;
+  }
+
+  if (stored.year !== expected.year) {
+    return stored.year < expected.year;
+  }
+  return stored.monthIndex < expected.monthIndex;
+}
+
 function defaultBillingPeriodFromToday() {
-  const now = new Date();
-  const startIndex = now.getMonth();
-  const nextEndIndex = (startIndex + 1) % 12;
-  const endYear =
-    startIndex === 11 ? now.getFullYear() + 1 : now.getFullYear();
-  return `${MONTH_NAMES[startIndex]} - ${MONTH_NAMES[nextEndIndex]} ${endYear}`;
+  return getExpectedBillingPeriod(new Date());
 }
 
 function shiftBillingPeriod(currentPeriod: string, delta: number) {
@@ -546,7 +742,10 @@ function scheduleErrorThud(
   saw.stop(startAt + duration + 0.05);
 }
 
-function playAppleErrorSfx(audioCtxRef: AudioContextRef) {
+function playAppleErrorSfx(
+  audioCtxRef: AudioContextRef,
+  options?: { haptic?: boolean },
+) {
   try {
     const now =
       typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -594,10 +793,8 @@ function playAppleErrorSfx(audioCtxRef: AudioContextRef) {
       duration: 0.24,
     });
 
-    try {
-      navigator.vibrate?.([100, 50, 160]);
-    } catch {
-      // Haptics are best-effort only.
+    if (options?.haptic !== false) {
+      triggerHaptic("error");
     }
   } catch {
     // Silent fallback if audio is blocked or unavailable.
@@ -622,7 +819,7 @@ function PaymentStatusBadge({
       key={status}
       initial={{ scale: 0.85 }}
       animate={{ scale: 1 }}
-      transition={{ type: "spring", stiffness: 420, damping: 18 }}
+      transition={APPLE_SNAPPY}
       className={className}
     >
       {status}
@@ -630,12 +827,59 @@ function PaymentStatusBadge({
   );
 }
 
+const AppleModalBackdrop = forwardRef<
+  HTMLDivElement,
+  {
+    children: ReactNode;
+    onDismiss?: () => void;
+    zClass?: string;
+    panelClassName?: string;
+    isNightMode?: boolean;
+  }
+>(function AppleModalBackdrop(
+  {
+    children,
+    onDismiss,
+    zClass = "z-[55]",
+    panelClassName = "w-full max-w-md",
+    isNightMode = false,
+  },
+  ref,
+) {
+  return (
+    <motion.div
+      ref={ref}
+      className={`fixed inset-0 ${zClass} flex items-end justify-center p-4 backdrop-blur-sm sm:items-center ${
+        isNightMode ? "bg-black/70" : "bg-slate-900/40"
+      } ${THEME_TRANSITION}`}
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={APPLE_MODAL}
+      onClick={onDismiss}
+    >
+      <motion.div
+        initial={{ opacity: 0, scale: 0.94, y: 16 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.96, y: 10 }}
+        transition={APPLE_MODAL}
+        className={panelClassName}
+        onClick={(event) => event.stopPropagation()}
+      >
+        {children}
+      </motion.div>
+    </motion.div>
+  );
+});
+
 function MobileSuccessOverlay({
   message,
   onDismiss,
+  isNightMode = false,
 }: {
   message: string;
   onDismiss: () => void;
+  isNightMode?: boolean;
 }) {
   useEffect(() => {
     const timer = window.setTimeout(onDismiss, 2200);
@@ -644,21 +888,27 @@ function MobileSuccessOverlay({
 
   return (
     <motion.div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/35 p-6 md:hidden"
+      className={`fixed inset-0 z-[70] flex items-center justify-center p-6 backdrop-blur-sm md:hidden ${
+        isNightMode ? "bg-black/70" : "bg-slate-950/35"
+      } ${THEME_TRANSITION}`}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      transition={{ duration: 0.18, ease: APPLE_EASE }}
+      transition={APPLE_MODAL}
       onClick={onDismiss}
     >
       <motion.div
         role="status"
         aria-live="polite"
-        initial={{ opacity: 0, scale: 0.86, y: 12 }}
+        initial={{ opacity: 0, scale: 0.94, y: 16 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.94, y: 8 }}
-        transition={{ type: "spring", stiffness: 320, damping: 19 }}
-        className="w-full max-w-sm rounded-3xl border border-white/40 bg-white/80 px-6 py-8 text-center shadow-2xl backdrop-blur-xl"
+        exit={{ opacity: 0, scale: 0.96, y: 10 }}
+        transition={APPLE_MODAL}
+        className={`w-full max-w-sm rounded-3xl px-6 py-8 text-center shadow-2xl backdrop-blur-xl ${
+          isNightMode
+            ? "border border-zinc-700/80 bg-[#1C1C1E]/85 text-white"
+            : "border border-white/40 bg-white/80"
+        } ${THEME_TRANSITION}`}
         onClick={(event) => event.stopPropagation()}
       >
         <div className="mx-auto flex h-20 w-20 items-center justify-center">
@@ -672,7 +922,7 @@ function MobileSuccessOverlay({
               strokeWidth="4"
               initial={{ pathLength: 0, opacity: 0.35 }}
               animate={{ pathLength: 1, opacity: 1 }}
-              transition={{ duration: 0.45, ease: APPLE_EASE }}
+              transition={APPLE_FLUID}
             />
             <motion.path
               d="M22 37.5 L31.5 47 L51 27"
@@ -683,14 +933,24 @@ function MobileSuccessOverlay({
               strokeLinejoin="round"
               initial={{ pathLength: 0 }}
               animate={{ pathLength: 1 }}
-              transition={{ duration: 0.35, delay: 0.22, ease: APPLE_EASE }}
+              transition={{ ...APPLE_FLUID, delay: 0.08 }}
             />
           </svg>
         </div>
-        <p className="mt-4 text-lg font-semibold tracking-tight text-slate-900">
+        <p
+          className={`mt-4 text-lg font-semibold tracking-tight ${
+            isNightMode ? "text-white" : "text-slate-900"
+          }`}
+        >
           {message}
         </p>
-        <p className="mt-1 text-sm text-slate-500">Tap anywhere to dismiss</p>
+        <p
+          className={`mt-1 text-sm ${
+            isNightMode ? "text-zinc-400" : "text-slate-500"
+          }`}
+        >
+          Tap anywhere to dismiss
+        </p>
       </motion.div>
     </motion.div>
   );
@@ -725,14 +985,35 @@ function peso(amount: number) {
   return `₱${amount.toLocaleString("en-PH")}`;
 }
 
-const fieldClass =
-  "min-h-12 w-full rounded-lg border border-slate-300 bg-white px-3 py-3 text-base font-normal text-slate-900 outline-none focus:border-slate-900";
+const THEME_TRANSITION = "transition-colors duration-700 ease-in-out";
+
+type ThemePreference = "auto" | "light" | "dark";
+
+function fieldClassFor(night: boolean) {
+  return night
+    ? "min-h-12 w-full rounded-lg border border-zinc-700 bg-[#2C2C2E] px-3 py-3 text-base font-normal text-white placeholder-zinc-400 outline-none focus:border-zinc-500"
+    : "min-h-12 w-full rounded-lg border border-slate-300 bg-white px-3 py-3 text-base font-normal text-slate-900 outline-none focus:border-slate-900";
+}
+
 const primaryButtonClass =
   "inline-flex min-h-12 w-full items-center justify-center rounded-lg bg-slate-900 px-4 py-3 text-sm font-medium text-white hover:bg-slate-700 sm:w-auto";
-const secondaryButtonClass =
-  "inline-flex min-h-10 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50";
-const dangerButtonClass =
-  "inline-flex min-h-10 items-center justify-center rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-800 hover:bg-rose-100";
+
+function secondaryButtonClassFor(night: boolean) {
+  return night
+    ? "inline-flex min-h-10 items-center justify-center rounded-lg border border-zinc-700 bg-[#2C2C2E] px-3 py-2 text-sm font-medium text-zinc-100 hover:bg-zinc-800"
+    : "inline-flex min-h-10 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50";
+}
+
+function dangerButtonClassFor(night: boolean) {
+  return night
+    ? "inline-flex min-h-10 items-center justify-center rounded-lg border border-red-800 bg-red-950/70 px-3 py-2 text-sm font-medium text-red-300 hover:bg-red-950"
+    : "inline-flex min-h-10 items-center justify-center rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-800 hover:bg-rose-100";
+}
+
+/** @deprecated Prefer fieldClassFor(isNightMode) inside Home — kept for any stray refs during edit. */
+const fieldClass = fieldClassFor(false);
+const secondaryButtonClass = secondaryButtonClassFor(false);
+const dangerButtonClass = dangerButtonClassFor(false);
 
 function asRentTier(value: unknown): RentTier | null {
   const amount = typeof value === "number" ? value : Number(value);
@@ -850,7 +1131,16 @@ function mapUnits(unitRows: UnitRow[], paymentRows: PaymentRow[]): DashboardUnit
   });
 }
 
-function statusTone(status: PaymentStatus) {
+function statusTone(status: PaymentStatus, night = false) {
+  if (night) {
+    if (status === "Paid") {
+      return "bg-emerald-950/70 text-emerald-300 ring-emerald-800";
+    }
+    if (status === "Partial") {
+      return "bg-amber-950/70 text-amber-300 ring-amber-800";
+    }
+    return "bg-red-950/70 text-red-300 ring-red-800";
+  }
   if (status === "Paid") {
     return "bg-emerald-50 text-emerald-700 ring-emerald-200";
   }
@@ -858,6 +1148,12 @@ function statusTone(status: PaymentStatus) {
     return "bg-yellow-50 text-yellow-800 ring-yellow-200";
   }
   return "bg-red-50 text-red-700 ring-red-200";
+}
+
+function occupancyTone(night: boolean) {
+  return night
+    ? "rounded-full bg-zinc-800 px-2.5 py-1 text-xs font-semibold text-zinc-300 ring-1 ring-zinc-700"
+    : "rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600";
 }
 
 function mapExpense(row: Record<string, unknown>): Expense | null {
@@ -1382,10 +1678,13 @@ function ReceiptThumbnail({
   }
 
   return (
-    <button
+    <motion.button
       type="button"
+      whileTap={{ scale: 0.96 }}
+      transition={APPLE_SNAPPY}
       onClick={(event) => {
         event.stopPropagation();
+        triggerHaptic("medium");
         onOpen();
       }}
       className={`group overflow-hidden rounded-xl bg-slate-50 text-left ring-1 ring-slate-200 ${className ?? ""}`}
@@ -1399,7 +1698,7 @@ function ReceiptThumbnail({
       <span className="block px-3 py-2 text-xs font-medium text-slate-600">
         Tap to verify receipt photo
       </span>
-    </button>
+    </motion.button>
   );
 }
 
@@ -1558,6 +1857,57 @@ export default function Home() {
     useState<PendingPeriodChange | null>(null);
   const [periodResetChecked, setPeriodResetChecked] = useState(true);
   const [confirmingPeriodChange, setConfirmingPeriodChange] = useState(false);
+  const [autoPeriodNotice, setAutoPeriodNotice] = useState<string | null>(null);
+  const [themePreference, setThemePreference] =
+    useState<ThemePreference>("auto");
+  // Static false for prerender — real clock sync happens in useEffect only.
+  const [isNightMode, setIsNightMode] = useState(false);
+  const hasManualOverrideRef = useRef(false);
+  const hasAutoAdjustedRef = useRef(false);
+  /** Locked random suffixes for inline unit blockers — stable across keystrokes. */
+  const alertSuffixCacheRef = useRef<Record<string, string>>({});
+
+  function formatUnitAlert(
+    unitId: string,
+    alertKey: string,
+    message: string,
+  ): string {
+    const cacheKey = `${unitId}-${alertKey}`;
+    const cached = alertSuffixCacheRef.current[cacheKey];
+    const base = stripAlertSuffixes(message);
+    if (!base) {
+      return message;
+    }
+    if (!ALERT_SUFFIX_ENABLED) {
+      return `${base}.`;
+    }
+    if (cached) {
+      return `${base}${cached}`;
+    }
+    // Avoid hydration mismatch — only roll a suffix after mount on the client.
+    if (typeof window === "undefined") {
+      return base;
+    }
+    const suffix = pickRandomAlertSuffix();
+    alertSuffixCacheRef.current[cacheKey] = suffix;
+    return `${base}${suffix}`;
+  }
+
+  function syncUnitAlertCache(
+    unitId: string,
+    activeKeys: Iterable<string>,
+  ) {
+    const active = new Set(activeKeys);
+    const prefix = `${unitId}-`;
+    for (const key of Object.keys(alertSuffixCacheRef.current)) {
+      if (key.startsWith(prefix)) {
+        const alertKey = key.slice(prefix.length);
+        if (!active.has(alertKey)) {
+          delete alertSuffixCacheRef.current[key];
+        }
+      }
+    }
+  }
   const lastRateUpdatedAtRef = useRef<string | null>(null);
   const persistRateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
@@ -1570,6 +1920,7 @@ export default function Home() {
   const [receiptNoticeIsError, setReceiptNoticeIsError] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [expandedUnitId, setExpandedUnitId] = useState<string | null>(null);
+  const [billingPeriodSlideDir, setBillingPeriodSlideDir] = useState<1 | -1>(1);
   const [selectedDesktopUnitId, setSelectedDesktopUnitId] = useState<
     string | null
   >(null);
@@ -1608,6 +1959,60 @@ export default function Home() {
     // Defer Date.now() so prerender does not capture a blocking current-time read.
     setBillingPeriodPlaceholder(getNextBillingPeriod(""));
   }, []);
+
+  useEffect(() => {
+    const syncNightMode = () => {
+      if (themePreference === "light") {
+        setIsNightMode(false);
+        return;
+      }
+      if (themePreference === "dark") {
+        setIsNightMode(true);
+        return;
+      }
+      const hour = new Date().getHours();
+      setIsNightMode(hour >= 18 || hour < 6);
+    };
+
+    syncNightMode();
+    const timer = window.setInterval(syncNightMode, 60_000);
+    return () => window.clearInterval(timer);
+  }, [themePreference]);
+
+  const fieldClass = fieldClassFor(isNightMode);
+  const secondaryButtonClass = secondaryButtonClassFor(isNightMode);
+  const dangerButtonClass = dangerButtonClassFor(isNightMode);
+  const pageShellClass = isNightMode
+    ? `min-h-full bg-black text-zinc-100 ${THEME_TRANSITION}`
+    : `min-h-full bg-[#F5F5F7] text-slate-900 ${THEME_TRANSITION}`;
+  const cardShellClass = isNightMode
+    ? `bg-[#1C1C1E] shadow-sm ring-1 ring-zinc-800 ${THEME_TRANSITION}`
+    : `bg-white shadow-sm ring-1 ring-slate-200 ${THEME_TRANSITION}`;
+  const nestedBoxClass = isNightMode
+    ? `bg-[#2C2C2E] ring-1 ring-zinc-700 ${THEME_TRANSITION}`
+    : `bg-slate-50 ring-1 ring-slate-200 ${THEME_TRANSITION}`;
+  const mutedTextClass = isNightMode ? "text-zinc-400" : "text-slate-500";
+  const labelTextClass = isNightMode ? "text-zinc-300" : "text-slate-700";
+  const headingTextClass = isNightMode ? "text-white" : "text-slate-900";
+  const modalPanelClass = isNightMode
+    ? `rounded-2xl border border-zinc-700/80 bg-[#1C1C1E]/85 p-5 text-white shadow-xl backdrop-blur-xl ${THEME_TRANSITION}`
+    : `rounded-2xl border border-white/40 bg-white/90 p-5 shadow-xl backdrop-blur-xl ${THEME_TRANSITION}`;
+  const errorBannerClass = isNightMode
+    ? "rounded-xl border border-red-800 bg-red-950/70 px-4 py-3 text-sm text-red-300"
+    : "rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800";
+  const warningBannerClass = isNightMode
+    ? "rounded-2xl bg-amber-950/70 px-4 py-3 text-amber-200 ring-1 ring-amber-800"
+    : "rounded-2xl bg-amber-50 px-4 py-3 text-amber-950 ring-1 ring-amber-200";
+  const infoBannerClass = isNightMode
+    ? "rounded-2xl bg-sky-950/70 px-4 py-3 text-sky-200 ring-1 ring-sky-800"
+    : "rounded-2xl bg-sky-50 px-4 py-3 text-sky-950 ring-1 ring-sky-200";
+
+  function cycleThemePreference() {
+    triggerHaptic("selection");
+    setThemePreference((current) =>
+      current === "auto" ? "light" : current === "light" ? "dark" : "auto",
+    );
+  }
 
   function applyElectricityRateMeta(
     meta: ElectricityRateMeta,
@@ -1712,8 +2117,8 @@ export default function Home() {
 
       if (!supabase) {
         if (!cancelled) {
-          setLoadError("Supabase URL or anon key is missing.");
-          setExpensesError("Supabase URL or anon key is missing.");
+          setLoadError(formatAlert("Supabase URL or anon key is missing."));
+          setExpensesError(formatAlert("Supabase URL or anon key is missing."));
           setLoading(false);
           setExpensesLoading(false);
         }
@@ -1754,7 +2159,7 @@ export default function Home() {
       }
 
       if (expenseResult.error) {
-        setExpensesError(expenseResult.error.message);
+        setExpensesError(formatAlert(expenseResult.error.message));
         setExpenses([]);
       } else {
         const mappedExpenses = (expenseResult.data ?? [])
@@ -1770,7 +2175,7 @@ export default function Home() {
 
       if (unitError) {
         console.error("Supabase Units query failed:", unitError);
-        setLoadError(unitError.message);
+        setLoadError(formatAlert(unitError.message));
         setUnits([]);
         setLedger([]);
         setLoading(false);
@@ -1790,10 +2195,12 @@ export default function Home() {
       applyElectricityRateMeta(rateMeta, { showNotice: true });
 
       if (paymentError) {
-        setLoadError(paymentError.message);
+        setLoadError(formatAlert(paymentError.message));
       } else if ((unitRows?.length ?? 0) > 0 && mapped.length === 0) {
         setLoadError(
-          "Units were found, but none have a base rent of ₱2,500, ₱3,000, or ₱5,000.",
+          formatAlert(
+            "Units were found, but none have a base rent of ₱2,500, ₱3,000, or ₱5,000.",
+          ),
         );
       } else {
         setLoadError(null);
@@ -1807,6 +2214,73 @@ export default function Home() {
       cancelled = true;
     };
   }, [authReady, sessionUserId]);
+
+  useEffect(() => {
+    if (
+      loading ||
+      !sessionUserId ||
+      units.length === 0 ||
+      hasAutoAdjustedRef.current ||
+      hasManualOverrideRef.current ||
+      startingNewMonth ||
+      confirmingPeriodChange
+    ) {
+      return;
+    }
+
+    // Date read stays inside this effect only (hydration / prerender safe).
+    const expectedPeriod = getExpectedBillingPeriod(new Date());
+    const storedPeriod =
+      units.find((unit) => unit.billingPeriod.trim())?.billingPeriod.trim() ??
+      "";
+
+    if (!isPeriodBehind(storedPeriod, expectedPeriod)) {
+      hasAutoAdjustedRef.current = true;
+      return;
+    }
+
+    hasAutoAdjustedRef.current = true;
+    let cancelled = false;
+
+    void (async () => {
+      // Re-check against latest units in case another pass already rolled.
+      const latestStored =
+        unitsRef.current
+          .find((unit) => unit.billingPeriod.trim())
+          ?.billingPeriod.trim() ?? "";
+      if (!isPeriodBehind(latestStored, expectedPeriod)) {
+        return;
+      }
+
+      setStartingNewMonth(true);
+      try {
+        await applyBillingPeriodRollover(expectedPeriod);
+        if (!cancelled) {
+          setAutoPeriodNotice(
+            `Billing period automatically updated to ${expectedPeriod} (10th of the month).`,
+          );
+        }
+      } catch (error) {
+        console.error("Automatic billing period rollover failed:", error);
+      } finally {
+        if (!cancelled) {
+          setStartingNewMonth(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // applyBillingPeriodRollover is a function declaration in this component.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- run once after units load; refs guard re-entry
+  }, [
+    loading,
+    sessionUserId,
+    units,
+    startingNewMonth,
+    confirmingPeriodChange,
+  ]);
 
   useEffect(() => {
     if (!supabase || !sessionUserId) {
@@ -1884,6 +2358,7 @@ export default function Home() {
     visibleUnits.find((unit) => unit.id === selectedDesktopUnitId) ?? null;
 
   function announceSuccess(message: string) {
+    triggerHaptic("success");
     if (isMobile && !reduceMotion) {
       setMobileSuccess(message);
       setReceiptNotice(null);
@@ -2018,7 +2493,7 @@ export default function Home() {
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!supabase) {
-      setLoginError("Supabase is not configured.");
+      setLoginError(formatAlert("Supabase is not configured."));
       return;
     }
 
@@ -2034,7 +2509,7 @@ export default function Home() {
 
     if (error) {
       announceWarning();
-      setLoginError(error.message);
+      setLoginError(formatAlert(error.message));
       return;
     }
 
@@ -2052,7 +2527,7 @@ export default function Home() {
     setSigningOut(false);
 
     if (error) {
-      setLoadError(error.message);
+      setLoadError(formatAlert(error.message));
     }
   }
 
@@ -2062,15 +2537,15 @@ export default function Home() {
     const parsedAmount = Number(amount);
 
     if (!trimmedDescription) {
-      setExpensesError("Enter a description.");
+      setExpensesError(formatAlert("Enter a description."));
       return;
     }
     if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
-      setExpensesError("Enter an amount of zero or more.");
+      setExpensesError(formatAlert("Enter an amount of zero or more."));
       return;
     }
     if (!supabase) {
-      setExpensesError("Supabase is not configured.");
+      setExpensesError(formatAlert("Supabase is not configured."));
       return;
     }
 
@@ -2091,7 +2566,7 @@ export default function Home() {
 
     if (error) {
       announceWarning();
-      setExpensesError(error.message);
+      setExpensesError(formatAlert(error.message));
       return;
     }
 
@@ -2125,7 +2600,7 @@ export default function Home() {
     }
 
     if (!supabase) {
-      patchUnit(item.id, { message: "Supabase is not configured." });
+      patchUnit(item.id, { message: formatAlert("Supabase is not configured.") });
       return;
     }
 
@@ -2140,7 +2615,7 @@ export default function Home() {
     if (error) {
       patchUnit(item.id, {
         balance: previousBalance,
-        message: error.message,
+        message: formatAlert(error.message),
       });
     }
   }
@@ -2148,7 +2623,7 @@ export default function Home() {
   async function changeStatus(item: DashboardUnit, status: UnitStatus) {
     if (!isAdmin) {
       patchUnit(item.id, {
-        message: "Only Admin can change unit status.",
+        message: formatAlert("Only Admin can change unit status."),
       });
       return;
     }
@@ -2157,7 +2632,7 @@ export default function Home() {
     if (!supabase) {
       patchUnit(item.id, {
         status: item.status,
-        message: "Supabase is not configured.",
+        message: formatAlert("Supabase is not configured."),
       });
       return;
     }
@@ -2170,7 +2645,7 @@ export default function Home() {
     if (error) {
       patchUnit(item.id, {
         status: item.status,
-        message: error.message,
+        message: formatAlert(error.message),
       });
     }
   }
@@ -2180,7 +2655,7 @@ export default function Home() {
     if (!supabase) {
       patchUnit(item.id, {
         paymentMethod: item.paymentMethod,
-        message: "Supabase is not configured.",
+        message: formatAlert("Supabase is not configured."),
       });
       return;
     }
@@ -2194,7 +2669,7 @@ export default function Home() {
       if (error) {
         patchUnit(item.id, {
           paymentMethod: item.paymentMethod,
-          message: error.message,
+          message: formatAlert(error.message),
         });
       }
       return;
@@ -2217,7 +2692,7 @@ export default function Home() {
     if (error) {
       patchUnit(item.id, {
         paymentMethod: item.paymentMethod,
-        message: error.message,
+        message: formatAlert(error.message),
       });
       return;
     }
@@ -2235,6 +2710,7 @@ export default function Home() {
   }, [billingPeriodPlaceholder, units]);
 
   function requestBillingPeriodStep(direction: "next" | "prev") {
+    triggerHaptic("selection");
     if (!isAdmin || startingNewMonth || confirmingPeriodChange) {
       return;
     }
@@ -2246,7 +2722,9 @@ export default function Home() {
     }
 
     unlockAudio(audioCtxRef);
-    playAppleErrorSfx(audioCtxRef);
+    setBillingPeriodSlideDir(direction === "next" ? 1 : -1);
+    triggerHaptic("warning");
+    playAppleErrorSfx(audioCtxRef, { haptic: false });
     setPeriodResetChecked(direction === "next");
     setPendingPeriodChange({ direction, from, to });
   }
@@ -2364,6 +2842,9 @@ export default function Home() {
     const shouldRollover =
       pending.direction === "next" && periodResetChecked;
 
+    // Admin confirmed a manual step — don't auto-snap back this session.
+    hasManualOverrideRef.current = true;
+
     setConfirmingPeriodChange(true);
     setStartingNewMonth(true);
     try {
@@ -2408,7 +2889,7 @@ export default function Home() {
     if (!isAdmin && !hasScannedReceipt(item)) {
       announceWarning();
       patchUnit(item.id, {
-        message: STAFF_RECEIPT_REQUIRED_HINT,
+        message: formatAlert(STAFF_RECEIPT_REQUIRED_HINT),
       });
       return;
     }
@@ -2416,7 +2897,7 @@ export default function Home() {
     if (!isAdmin && hasBillingPeriodMismatch(item)) {
       announceWarning();
       patchUnit(item.id, {
-        message: billingPeriodMismatchMessage(item),
+        message: formatAlert(billingPeriodMismatchMessage(item)),
       });
       return;
     }
@@ -2424,7 +2905,7 @@ export default function Home() {
     if (!hasValidElectricityRate) {
       announceWarning();
       patchUnit(item.id, {
-        message: electricityRateRequiredMessage,
+        message: formatAlert(electricityRateRequiredMessage),
       });
       return;
     }
@@ -2433,12 +2914,13 @@ export default function Home() {
     if (blockers.length > 0) {
       announceWarning();
       patchUnit(item.id, {
-        message: staffMarkPaidHint(blockers),
+        message: formatAlert(staffMarkPaidHint(blockers)),
       });
       return;
     }
 
     if (!isAdmin) {
+      triggerHaptic("medium");
       setPendingPaidUnitId(item.id);
       return;
     }
@@ -2471,7 +2953,7 @@ export default function Home() {
       announceWarning();
       const blockers = getStaffMarkPaidBlockers(item);
       patchUnit(item.id, {
-        message:
+        message: formatAlert(
           !isAdmin && !hasScannedReceipt(item)
             ? STAFF_RECEIPT_REQUIRED_HINT
             : !isAdmin && hasBillingPeriodMismatch(item)
@@ -2479,6 +2961,7 @@ export default function Home() {
               : !hasValidElectricityRate
                 ? electricityRateRequiredMessage
                 : staffMarkPaidHint(blockers),
+        ),
       });
       setPendingPaidUnitId(null);
       return;
@@ -2507,7 +2990,7 @@ export default function Home() {
     if (markingPaid && !isAdmin && !hasScannedReceipt(item)) {
       announceWarning();
       patchUnit(item.id, {
-        message: STAFF_RECEIPT_REQUIRED_HINT,
+        message: formatAlert(STAFF_RECEIPT_REQUIRED_HINT),
       });
       return;
     }
@@ -2515,7 +2998,7 @@ export default function Home() {
     if (markingPaid && !isAdmin && hasBillingPeriodMismatch(item)) {
       announceWarning();
       patchUnit(item.id, {
-        message: billingPeriodMismatchMessage(item),
+        message: formatAlert(billingPeriodMismatchMessage(item)),
       });
       return;
     }
@@ -2523,7 +3006,7 @@ export default function Home() {
     if (markingPaid && !hasValidElectricityRate) {
       announceWarning();
       patchUnit(item.id, {
-        message: electricityRateRequiredMessage,
+        message: formatAlert(electricityRateRequiredMessage),
       });
       return;
     }
@@ -2533,7 +3016,7 @@ export default function Home() {
       if (blockers.length > 0) {
         announceWarning();
         patchUnit(item.id, {
-          message: staffMarkPaidHint(blockers),
+          message: formatAlert(staffMarkPaidHint(blockers)),
         });
         return;
       }
@@ -2597,7 +3080,7 @@ export default function Home() {
         announceWarning();
         patchUnit(item.id, {
           paymentStatus: item.paymentStatus,
-          message: "Supabase is not configured.",
+          message: formatAlert("Supabase is not configured."),
         });
         return;
       }
@@ -2628,7 +3111,7 @@ export default function Home() {
         announceWarning();
         patchUnit(item.id, {
           paymentStatus: item.paymentStatus,
-          message: error.message,
+          message: formatAlert(error.message),
         });
         return;
       }
@@ -2651,7 +3134,7 @@ export default function Home() {
         announceWarning();
         patchUnit(item.id, {
           paymentStatus: item.paymentStatus,
-          message: unitPaidError.message,
+          message: formatAlert(unitPaidError.message),
         });
         return;
       }
@@ -2684,11 +3167,6 @@ export default function Home() {
 
       if (isMobile) {
         playApplePayChime(audioCtxRef);
-        try {
-          navigator.vibrate?.([30, 50, 40]);
-        } catch {
-          // Haptics are best-effort only.
-        }
       }
       announceSuccess(`${item.label} Marked as Paid`);
       return;
@@ -2704,7 +3182,7 @@ export default function Home() {
         announceWarning();
         patchUnit(item.id, {
           paymentStatus: item.paymentStatus,
-          message: unitStatusError.message,
+          message: formatAlert(unitStatusError.message),
         });
         return;
       }
@@ -2720,7 +3198,7 @@ export default function Home() {
         announceWarning();
         patchUnit(item.id, {
           paymentStatus: item.paymentStatus,
-          message: error.message,
+          message: formatAlert(error.message),
         });
         return;
       }
@@ -2778,7 +3256,11 @@ export default function Home() {
               split ? "sm:col-span-2" : ""
             }`}
           >
-            {formatAlert(billingPeriodMismatchMessage(item))}
+            {formatUnitAlert(
+              item.id,
+              "billing-mismatch",
+              billingPeriodMismatchMessage(item),
+            )}
           </div>
         ) : null}
         {moneyMismatch || readingMismatch ? (
@@ -2788,21 +3270,25 @@ export default function Home() {
           >
             {moneyMismatch ? (
               <p className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-                {formatAlert(
+                {formatUnitAlert(
+                  item.id,
+                  "money-mismatch",
                   `Amount mismatch: rent paid (${peso(Number(item.rentPaid))}) + electricity paid (${peso(Number(item.electricityPaid))}) does not equal total paid (${peso(Number(item.amountPaid))}). Check the receipt before marking as paid.`,
                 )}
               </p>
             ) : null}
             {readingMismatch ? (
               <p className="rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-sm text-rose-900">
-                {formatAlert(
+                {formatUnitAlert(
+                  item.id,
+                  "reading-mismatch",
                   `Reading mismatch: current kWh (${Number(item.currentReading).toLocaleString("en-PH")}) is lower than previous kWh (${Number(item.previousReading).toLocaleString("en-PH")}). Verify the handwritten meter reading.`,
                 )}
               </p>
             ) : null}
           </div>
         ) : null}
-        <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
           Previous kWh
           <input
             type="number"
@@ -2823,11 +3309,15 @@ export default function Home() {
             }}
             placeholder="Previous kWh"
             className={`${fieldClass}${
-              isAdmin ? "" : " cursor-not-allowed bg-slate-50 text-slate-600"
+              isAdmin
+                ? ""
+                : isNightMode
+                  ? " cursor-not-allowed bg-[#2C2C2E] text-zinc-400"
+                  : " cursor-not-allowed bg-slate-50 text-slate-600"
             }`}
           />
         </label>
-        <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
           Current kWh
           <input
             type="number"
@@ -2845,7 +3335,7 @@ export default function Home() {
             className={fieldClass}
           />
         </label>
-        <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
           Payment Date
           <input
             type="date"
@@ -2859,7 +3349,7 @@ export default function Home() {
             className={fieldClass}
           />
         </label>
-        <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
           Billing Period
           <input
             type="text"
@@ -2871,11 +3361,15 @@ export default function Home() {
             }}
             placeholder={billingPeriodPlaceholder}
             className={`${fieldClass}${
-              isAdmin ? "" : " cursor-not-allowed bg-slate-50 text-slate-600"
+              isAdmin
+                ? ""
+                : isNightMode
+                  ? " cursor-not-allowed bg-[#2C2C2E] text-zinc-400"
+                  : " cursor-not-allowed bg-slate-50 text-slate-600"
             }`}
           />
         </label>
-        <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
           Rent Paid
           <input
             type="number"
@@ -2893,7 +3387,7 @@ export default function Home() {
             className={fieldClass}
           />
         </label>
-        <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
           Electricity Paid
           <input
             type="number"
@@ -2911,7 +3405,7 @@ export default function Home() {
             className={fieldClass}
           />
         </label>
-        <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
           Total Paid
           <input
             type="number"
@@ -2929,7 +3423,7 @@ export default function Home() {
             className={fieldClass}
           />
         </label>
-        <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
           Payment method
           <select
             value={item.paymentMethod}
@@ -2949,26 +3443,26 @@ export default function Home() {
           </select>
         </label>
         <dl
-          className={`grid grid-cols-1 gap-2 rounded-xl bg-slate-50 p-3 text-sm ${
+          className={`grid grid-cols-1 gap-2 rounded-xl p-3 text-sm ${nestedBoxClass} ${
             split ? "sm:col-span-2 sm:grid-cols-2" : ""
           }`}
         >
           <div className="flex items-center justify-between gap-3">
-            <dt className="text-slate-500">Consumed kWh</dt>
-            <dd className="font-semibold text-slate-900">
+            <dt className={mutedTextClass}>Consumed kWh</dt>
+            <dd className={`font-semibold ${headingTextClass}`}>
               {bill.consumed === null
                 ? "—"
                 : `${bill.roundsToWholePeso ? bill.consumed.toFixed(0) : bill.consumed.toLocaleString("en-PH")} kWh`}
             </dd>
           </div>
           <div className="flex items-center justify-between gap-3">
-            <dt className="text-slate-500">Electricity Charge</dt>
+            <dt className={mutedTextClass}>Electricity Charge</dt>
             <dd className="font-medium">
               {formatMaybePeso(bill.electricityCharge, bill.roundsToWholePeso)}
             </dd>
           </div>
           <div className="flex items-center justify-between gap-3">
-            <dt className="text-slate-500">Remaining Balance</dt>
+            <dt className={mutedTextClass}>Remaining Balance</dt>
             <dd className="flex items-center gap-2">
               <span
                 className={`font-semibold ${
@@ -2992,13 +3486,13 @@ export default function Home() {
             </dd>
           </div>
           <div className="flex items-center justify-between gap-3">
-            <dt className="text-slate-500">Total Due</dt>
-            <dd className="font-semibold text-slate-900">
+            <dt className={mutedTextClass}>Total Due</dt>
+            <dd className={`font-semibold ${headingTextClass}`}>
               {formatMaybePeso(totalDueDisplay, bill.roundsToWholePeso)}
             </dd>
           </div>
         </dl>
-        <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
           Payment status
           {isAdmin ? (
             <select
@@ -3011,7 +3505,7 @@ export default function Home() {
                 }
                 void changePaymentStatus(item, next);
               }}
-              className={`${fieldClass} py-2 text-sm ${statusTone(item.paymentStatus)}`}
+              className={`${fieldClass} py-2 text-sm ${statusTone(item.paymentStatus, isNightMode)}`}
             >
               {PAYMENT_STATUSES.map((status) => (
                 <option
@@ -3027,13 +3521,13 @@ export default function Home() {
             </select>
           ) : (
             <span
-              className={`inline-flex min-h-12 items-center rounded-lg px-3 py-3 text-sm font-semibold ring-1 ${statusTone(item.paymentStatus)}`}
+              className={`inline-flex min-h-12 items-center rounded-lg px-3 py-3 text-sm font-semibold ring-1 ${statusTone(item.paymentStatus, isNightMode)}`}
             >
               {item.paymentStatus}
             </span>
           )}
         </label>
-        <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
           Unit status
           {isAdmin ? (
             <select
@@ -3055,7 +3549,11 @@ export default function Home() {
               value={item.status}
               readOnly
               disabled
-              className={`${fieldClass} cursor-not-allowed bg-slate-50 text-slate-600`}
+              className={`${fieldClass} cursor-not-allowed ${
+                isNightMode
+                  ? "bg-[#2C2C2E] text-zinc-400"
+                  : "bg-slate-50 text-slate-600"
+              }`}
             />
           )}
         </label>
@@ -3064,6 +3562,15 @@ export default function Home() {
           const scannedReceipt = hasScannedReceipt(item);
           const periodMismatch = hasBillingPeriodMismatch(item);
           const cannotMarkPaid = !canSubmitMarkAsPaid(item);
+          const markPaidHintKey = !hasValidElectricityRate
+            ? "electricity-rate"
+            : !isAdmin && !scannedReceipt
+              ? "receipt-required"
+              : !isAdmin && periodMismatch
+                ? "billing-mismatch-hint"
+                : markPaidBlockers.length > 0
+                  ? `blockers:${markPaidBlockers.slice().sort().join(",")}`
+                  : null;
           const markPaidHint = !hasValidElectricityRate
             ? electricityRateRequiredMessage
             : !isAdmin && !scannedReceipt
@@ -3074,6 +3581,14 @@ export default function Home() {
                   ? staffMarkPaidHint(markPaidBlockers)
                   : null;
 
+          const activeAlertKeys = [
+            billingMismatch ? "billing-mismatch" : null,
+            moneyMismatch ? "money-mismatch" : null,
+            readingMismatch ? "reading-mismatch" : null,
+            markPaidHintKey,
+          ].filter((key): key is string => key != null);
+          syncUnitAlertCache(item.id, activeAlertKeys);
+
           return (
             <>
               <div
@@ -3081,87 +3596,51 @@ export default function Home() {
                   split ? "sm:col-span-2" : ""
                 }`}
               >
-                {isMobile ? (
-                  <>
-                    <span
-                      className="inline-flex w-full sm:w-auto"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        unlockAudio(audioCtxRef);
-                        if (cannotMarkPaid && item.paymentStatus !== "Paid") {
-                          announceWarning();
-                          return;
-                        }
-                        requestMarkAsPaid(item);
-                      }}
-                    >
-                      <motion.button
-                        type="button"
-                        disabled={cannotMarkPaid}
-                        tabIndex={cannotMarkPaid ? -1 : undefined}
-                        whileTap={
-                          cannotMarkPaid ? undefined : { scale: 0.98 }
-                        }
-                        className={`${primaryButtonClass} pointer-events-none disabled:cursor-not-allowed disabled:bg-slate-400`}
-                      >
-                        Mark as Paid
-                      </motion.button>
-                    </span>
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.98 }}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void openPaymentHistory(item);
-                      }}
-                      className={primaryButtonClass}
-                    >
-                      View History
-                    </motion.button>
-                  </>
-                ) : (
-                  <>
-                    <span
-                      className="inline-flex w-full sm:w-auto"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        unlockAudio(audioCtxRef);
-                        if (cannotMarkPaid && item.paymentStatus !== "Paid") {
-                          announceWarning();
-                          return;
-                        }
-                        requestMarkAsPaid(item);
-                      }}
-                    >
-                      <button
-                        type="button"
-                        disabled={cannotMarkPaid}
-                        tabIndex={cannotMarkPaid ? -1 : undefined}
-                        className={`${primaryButtonClass} pointer-events-none disabled:cursor-not-allowed disabled:bg-slate-400`}
-                      >
-                        Mark as Paid
-                      </button>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        void openPaymentHistory(item);
-                      }}
-                      className={primaryButtonClass}
-                    >
-                      View History
-                    </button>
-                  </>
-                )}
+                <span
+                  className="inline-flex w-full sm:w-auto"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    triggerHaptic("light");
+                    unlockAudio(audioCtxRef);
+                    if (cannotMarkPaid && item.paymentStatus !== "Paid") {
+                      announceWarning();
+                      return;
+                    }
+                    requestMarkAsPaid(item);
+                  }}
+                >
+                  <motion.button
+                    type="button"
+                    disabled={cannotMarkPaid}
+                    tabIndex={cannotMarkPaid ? -1 : undefined}
+                    whileTap={cannotMarkPaid ? undefined : { scale: 0.96 }}
+                    transition={APPLE_SNAPPY}
+                    className={`${primaryButtonClass} pointer-events-none disabled:cursor-not-allowed disabled:bg-slate-400`}
+                  >
+                    Mark as Paid
+                  </motion.button>
+                </span>
+                <motion.button
+                  type="button"
+                  whileTap={{ scale: 0.96 }}
+                  transition={APPLE_SNAPPY}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    triggerHaptic("light");
+                    void openPaymentHistory(item);
+                  }}
+                  className={primaryButtonClass}
+                >
+                  View History
+                </motion.button>
               </div>
-              {markPaidHint ? (
+              {markPaidHint && markPaidHintKey ? (
                 <p
                   className={`text-sm text-amber-700 ${
                     split ? "sm:col-span-2" : ""
                   }`}
                 >
-                  {formatAlert(markPaidHint)}
+                  {formatUnitAlert(item.id, markPaidHintKey, markPaidHint)}
                 </p>
               ) : null}
             </>
@@ -3232,7 +3711,9 @@ export default function Home() {
         matched: null,
         failed: {
           fileName: file.name,
-          reason: "Gemini server is overloaded right now—tap Retry.",
+          reason: formatAlert(
+            "Gemini server is overloaded right now—tap Retry.",
+          ),
           errorType: "EXTERNAL_OVERLOAD",
           file,
         },
@@ -3245,7 +3726,7 @@ export default function Home() {
         matched: null,
         failed: {
           fileName: file.name,
-          reason: apiError.message,
+          reason: formatAlert(apiError.message),
           errorType: apiError.errorType,
           file:
             apiError.errorType === "EXTERNAL_OVERLOAD" ? file : undefined,
@@ -3261,7 +3742,9 @@ export default function Home() {
         matched: null,
         failed: {
           fileName: file.name,
-          reason: "The receipt did not include a readable kWh reading.",
+          reason: formatAlert(
+            "The receipt did not include a readable kWh reading.",
+          ),
           errorType: "IMAGE_ERROR",
         },
       };
@@ -3277,9 +3760,11 @@ export default function Home() {
         matched: null,
         failed: {
           fileName: file.name,
-          reason: unitName
-            ? `No unit matches “${unitName}”.`
-            : "The receipt did not include a unit name.",
+          reason: formatAlert(
+            unitName
+              ? `No unit matches “${unitName}”.`
+              : "The receipt did not include a unit name.",
+          ),
           errorType: "IMAGE_ERROR",
         },
       };
@@ -3290,10 +3775,11 @@ export default function Home() {
       receiptUrl = await uploadReceiptImage(matched.id, image);
     } catch (error) {
       // Still populate OCR fields even if storage fails; note it in the message.
-      const uploadMessage =
+      const uploadMessage = formatAlert(
         error instanceof Error
           ? error.message
-          : "Could not store the receipt image.";
+          : "Could not store the receipt image.",
+      );
       setUnits((prev) => {
         const next = prev.map((unit) =>
           unit.id === matched.id
@@ -3315,7 +3801,9 @@ export default function Home() {
         },
         failed: {
           fileName: file.name,
-          reason: `Matched ${matched.label}, but receipt image was not stored: ${uploadMessage}`,
+          reason: formatAlert(
+            `Matched ${matched.label}, but receipt image was not stored: ${stripAlertSuffixes(uploadMessage)}`,
+          ),
           errorType: "EXTERNAL_OVERLOAD",
           file,
         },
@@ -3385,10 +3873,11 @@ export default function Home() {
           } catch (error) {
             failedItems.push({
               fileName: file.name,
-              reason:
+              reason: formatAlert(
                 error instanceof Error
                   ? error.message
                   : "Gemini server is overloaded right now—tap Retry.",
+              ),
               errorType: "EXTERNAL_OVERLOAD",
               file,
             });
@@ -3445,7 +3934,9 @@ export default function Home() {
     if (totalMatched === 0 && totalFailed > 0) {
       setReceiptNoticeIsError(true);
       setReceiptNotice(
-        `Batch finished with ${totalFailed} issue${totalFailed === 1 ? "" : "s"} and no matched units.`,
+        formatAlert(
+          `Batch finished with ${totalFailed} issue${totalFailed === 1 ? "" : "s"} and no matched units.`,
+        ),
       );
     } else if (totalMatched > 0) {
       const summary =
@@ -3456,7 +3947,9 @@ export default function Home() {
       if (totalFailed > 0) {
         setReceiptNoticeIsError(false);
         setReceiptNotice(
-          `Batch finished: ${totalMatched} matched, ${totalFailed} need attention.`,
+          formatAlert(
+            `Batch finished: ${totalMatched} matched, ${totalFailed} need attention.`,
+          ),
         );
       }
       const hasScanWarning = [...matchedIds].some((unitId) => {
@@ -3473,7 +3966,7 @@ export default function Home() {
       }
     } else {
       setReceiptNoticeIsError(false);
-      setReceiptNotice("Batch finished with no matched units.");
+      setReceiptNotice(formatAlert("Batch finished with no matched units."));
     }
   }
 
@@ -3553,6 +4046,7 @@ export default function Home() {
     if (!isAdmin) {
       return;
     }
+    triggerHaptic("medium");
     setPaymentEditError(null);
     setPaymentEditDraft(historyRecordToEditDraft(record));
   }
@@ -3561,6 +4055,7 @@ export default function Home() {
     if (!isAdmin) {
       return;
     }
+    triggerHaptic("medium");
     setPaymentEditError(null);
     setPaymentEditDraft(ledgerEntryToEditDraft(entry));
   }
@@ -3573,7 +4068,7 @@ export default function Home() {
       return;
     }
     if (!supabase) {
-      setPaymentEditError("Supabase is not configured.");
+      setPaymentEditError(formatAlert("Supabase is not configured."));
       return;
     }
 
@@ -3610,7 +4105,7 @@ export default function Home() {
 
     if (error) {
       announceWarning();
-      setPaymentEditError(error.message);
+      setPaymentEditError(formatAlert(error.message));
       return;
     }
 
@@ -3745,6 +4240,7 @@ export default function Home() {
   }
 
   async function openPaymentHistory(unit: DashboardUnit) {
+    triggerHaptic("medium");
     setSelectedUnitName(unit.label);
     setHistoryOpen(true);
     setReceiptPreview(null);
@@ -3752,7 +4248,7 @@ export default function Home() {
     setHistoryError(null);
 
     if (!supabase) {
-      setHistoryError("Supabase is not configured.");
+      setHistoryError(formatAlert("Supabase is not configured."));
       setHistoryLoading(false);
       return;
     }
@@ -3789,7 +4285,7 @@ export default function Home() {
 
     if (error) {
       announceWarning();
-      setHistoryError(error.message);
+      setHistoryError(formatAlert(error.message));
       setPaymentHistory([]);
       setHistoryLoading(false);
       return;
@@ -3801,18 +4297,22 @@ export default function Home() {
 
   if (!authReady) {
     return (
-      <div className="flex min-h-full items-center justify-center bg-slate-100 px-5 text-slate-900">
-        <p className="text-sm text-slate-500">Checking session…</p>
+      <div
+        className={`flex items-center justify-center px-5 ${pageShellClass}`}
+      >
+        <p className={`text-sm ${mutedTextClass}`}>Checking session…</p>
       </div>
     );
   }
 
   if (!user) {
     return (
-      <div className="flex min-h-full items-center justify-center bg-slate-100 px-5 text-slate-900">
+      <div
+        className={`flex items-center justify-center px-5 ${pageShellClass}`}
+      >
         <form
           onSubmit={(event) => void signIn(event)}
-          className="w-full max-w-md rounded-2xl bg-white p-6 shadow-sm ring-1 ring-slate-200 sm:p-8"
+          className={`w-full max-w-md rounded-2xl p-6 sm:p-8 ${cardShellClass}`}
         >
           <div className="flex flex-col gap-2">
             <p className="text-sm font-medium tracking-wide text-slate-500">
@@ -3824,7 +4324,7 @@ export default function Home() {
             </p>
           </div>
           <div className="mt-6 flex flex-col gap-4">
-            <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+            <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
               Email
               <input
                 type="email"
@@ -3835,7 +4335,7 @@ export default function Home() {
                 className={fieldClass}
               />
             </label>
-            <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+            <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
               Password
               <input
                 type="password"
@@ -3847,9 +4347,7 @@ export default function Home() {
               />
             </label>
             {loginError ? (
-              <p className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-                {formatAlert(loginError)}
-              </p>
+              <p className={errorBannerClass}>{formatAlert(loginError)}</p>
             ) : null}
             <button
               type="submit"
@@ -3865,14 +4363,20 @@ export default function Home() {
   }
 
   return (
-    <div className="min-h-full bg-slate-100 text-slate-900">
+    <div className={pageShellClass}>
       <main className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-6 sm:gap-8 sm:px-6 sm:py-8 lg:px-8">
-        <header className="flex flex-col gap-4 rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 sm:flex-row sm:items-center sm:justify-between sm:p-5">
+        <header
+          className={`flex flex-col gap-4 rounded-2xl p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5 ${cardShellClass}`}
+        >
           <div className="min-w-0">
-            <p className="text-sm font-medium tracking-wide text-slate-500">
+            <p
+              className={`text-sm font-medium tracking-wide ${mutedTextClass}`}
+            >
               Rental ledger
             </p>
-            <p className="mt-1 truncate text-sm font-medium text-slate-900">
+            <p
+              className={`mt-1 truncate text-sm font-medium ${headingTextClass}`}
+            >
               {user.email}
             </p>
           </div>
@@ -3881,11 +4385,47 @@ export default function Home() {
               className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${
                 isAdmin
                   ? "bg-slate-900 text-white ring-slate-900"
-                  : "bg-slate-100 text-slate-700 ring-slate-200"
+                  : isNightMode
+                    ? "bg-zinc-800 text-zinc-200 ring-zinc-700"
+                    : "bg-slate-100 text-slate-700 ring-slate-200"
               }`}
             >
               {roleLabel}
             </span>
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.96 }}
+              transition={APPLE_SNAPPY}
+              onClick={cycleThemePreference}
+              aria-label={`Theme: ${themePreference}. Click to cycle Auto, Light, Dark.`}
+              title={`Theme: ${themePreference}`}
+              className={`inline-flex h-9 w-9 items-center justify-center rounded-full ring-1 ${
+                isNightMode
+                  ? "bg-[#2C2C2E] text-zinc-100 ring-zinc-700"
+                  : "bg-slate-100 text-slate-700 ring-slate-200"
+              }`}
+            >
+              {themePreference === "dark" ||
+              (themePreference === "auto" && isNightMode) ? (
+                <svg
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  className="h-4 w-4"
+                  aria-hidden="true"
+                >
+                  <path d="M17.293 13.293A8 8 0 0 1 6.707 2.707a8.001 8.001 0 1 0 10.586 10.586Z" />
+                </svg>
+              ) : (
+                <svg
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  className="h-4 w-4"
+                  aria-hidden="true"
+                >
+                  <path d="M10 2a1 1 0 0 1 1 1v1a1 1 0 1 1-2 0V3a1 1 0 0 1 1-1Zm0 12a1 1 0 0 1 1 1v1a1 1 0 1 1-2 0v-1a1 1 0 0 1 1-1Zm8-4a1 1 0 0 1-1 1h-1a1 1 0 1 1 0-2h1a1 1 0 0 1 1 1ZM4 10a1 1 0 0 1-1 1H2a1 1 0 1 1 0-2h1a1 1 0 0 1 1 1Zm11.657 5.657a1 1 0 0 1-1.414 0l-.707-.707a1 1 0 0 1 1.414-1.414l.707.707a1 1 0 0 1 0 1.414Zm-9.9-9.9a1 1 0 0 1-1.414 0l-.707-.707A1 1 0 0 1 4.05 2.636l.707.707a1 1 0 0 1 0 1.414Zm9.9-1.414a1 1 0 0 1 0 1.414l-.707.707A1 1 0 1 1 13.536 4.05l.707-.707a1 1 0 0 1 1.414 0Zm-9.9 9.9a1 1 0 0 1 0 1.414l-.707.707A1 1 0 1 1 2.636 15.95l.707-.707a1 1 0 0 1 1.414 0ZM10 6a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z" />
+                </svg>
+              )}
+            </motion.button>
             <button
               type="button"
               onClick={() => void signOut()}
@@ -3900,10 +4440,12 @@ export default function Home() {
         {electricityRateNotice ? (
           <div
             role="status"
-            className="flex flex-col gap-3 rounded-2xl bg-amber-50 px-4 py-3 text-amber-950 ring-1 ring-amber-200 sm:flex-row sm:items-center sm:justify-between"
+            className={`flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between ${warningBannerClass}`}
           >
             <p className="text-sm font-medium sm:text-[0.95rem]">
-              {formatAlert(
+              {formatUnitAlert(
+                "__global__",
+                `rate-notice-${electricityRateNotice.updatedAt}`,
                 electricityRateNotice.rate == null
                   ? `Electricity rate cleared by ${electricityRateNotice.updatedBy} at ${formatRateNoticeTime(electricityRateNotice.updatedAt)}`
                   : `Electricity rate updated to ₱${Number(
@@ -3916,8 +4458,31 @@ export default function Home() {
             </p>
             <button
               type="button"
-              onClick={dismissElectricityRateNotice}
+              onClick={() => {
+                delete alertSuffixCacheRef.current[
+                  `__global__-rate-notice-${electricityRateNotice.updatedAt}`
+                ];
+                dismissElectricityRateNotice();
+              }}
               className="shrink-0 rounded-xl bg-amber-900 px-3 py-2 text-sm font-semibold text-white"
+            >
+              Dismiss
+            </button>
+          </div>
+        ) : null}
+
+        {autoPeriodNotice ? (
+          <div
+            role="status"
+            className={`flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between ${infoBannerClass}`}
+          >
+            <p className="text-sm font-medium sm:text-[0.95rem]">
+              {autoPeriodNotice}
+            </p>
+            <button
+              type="button"
+              onClick={() => setAutoPeriodNotice(null)}
+              className="shrink-0 rounded-xl bg-sky-900 px-3 py-2 text-sm font-semibold text-white"
             >
               Dismiss
             </button>
@@ -3926,9 +4491,11 @@ export default function Home() {
 
         <section
           aria-label="Global controls"
-          className="flex flex-col gap-3 rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 sm:flex-row sm:items-center sm:justify-between"
+          className={`flex flex-col gap-3 rounded-2xl p-4 sm:flex-row sm:items-center sm:justify-between ${cardShellClass}`}
         >
-          <label className="flex w-full flex-col gap-1.5 text-sm font-medium text-slate-700 sm:flex-1">
+          <label
+            className={`flex w-full flex-col gap-1.5 text-sm font-medium sm:flex-1 ${labelTextClass}`}
+          >
             Electricity Rate (₱ / kWh)
             <input
               type="number"
@@ -3944,7 +4511,9 @@ export default function Home() {
             />
           </label>
           <div className="flex flex-col gap-2 sm:flex-1 sm:flex-row sm:items-center sm:justify-center">
-            <label
+            <motion.label
+              whileTap={scanningReceipt ? undefined : { scale: 0.96 }}
+              transition={APPLE_SNAPPY}
               className={`${primaryButtonClass} cursor-pointer ${
                 scanningReceipt ? "pointer-events-none opacity-60" : ""
               }`}
@@ -3960,8 +4529,12 @@ export default function Home() {
                 multiple
                 disabled={scanningReceipt}
                 className="sr-only"
-                onClick={() => unlockAudio(audioCtxRef)}
+                onClick={() => {
+                  triggerHaptic("light");
+                  unlockAudio(audioCtxRef);
+                }}
                 onChange={(event) => {
+                  triggerHaptic("light");
                   unlockAudio(audioCtxRef);
                   const selected = event.target.files
                     ? Array.from(event.target.files)
@@ -3972,13 +4545,17 @@ export default function Home() {
                   }
                 }}
               />
-            </label>
+            </motion.label>
             {isAdmin ? (
               <div
                 aria-label="Billing period"
-                className="inline-flex min-h-12 w-full items-center justify-between gap-1 rounded-lg border border-slate-300 bg-white px-1 py-1 sm:w-auto"
+                className={`inline-flex min-h-12 w-full items-center justify-between gap-1 rounded-lg border px-1 py-1 sm:w-auto ${
+                  isNightMode
+                    ? "border-zinc-700 bg-[#2C2C2E]"
+                    : "border-slate-300 bg-white"
+                } ${THEME_TRANSITION}`}
               >
-                <button
+                <motion.button
                   type="button"
                   aria-label="Previous billing period"
                   disabled={
@@ -3986,8 +4563,14 @@ export default function Home() {
                     confirmingPeriodChange ||
                     pendingPeriodChange !== null
                   }
+                  whileTap={{ scale: 0.96 }}
+                  transition={APPLE_SNAPPY}
                   onClick={() => requestBillingPeriodStep("prev")}
-                  className="inline-flex h-10 w-10 items-center justify-center rounded-md text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  className={`inline-flex h-10 w-10 items-center justify-center rounded-md disabled:cursor-not-allowed disabled:opacity-50 ${
+                    isNightMode
+                      ? "text-zinc-100 hover:bg-zinc-800"
+                      : "text-slate-800 hover:bg-slate-100"
+                  }`}
                 >
                   <svg
                     aria-hidden="true"
@@ -4003,11 +4586,30 @@ export default function Home() {
                       strokeLinejoin="round"
                     />
                   </svg>
-                </button>
-                <span className="min-w-0 flex-1 truncate px-2 text-center text-sm font-semibold text-slate-900">
-                  {activeBillingPeriod}
+                </motion.button>
+                <span
+                  className={`relative min-w-0 flex-1 overflow-hidden px-2 text-center text-sm font-semibold ${headingTextClass}`}
+                >
+                  <AnimatePresence mode="wait" initial={false}>
+                    <motion.span
+                      key={activeBillingPeriod}
+                      initial={{
+                        opacity: 0,
+                        x: billingPeriodSlideDir * 18,
+                      }}
+                      animate={{ opacity: 1, x: 0 }}
+                      exit={{
+                        opacity: 0,
+                        x: billingPeriodSlideDir * -18,
+                      }}
+                      transition={APPLE_SNAPPY}
+                      className="block truncate"
+                    >
+                      {activeBillingPeriod}
+                    </motion.span>
+                  </AnimatePresence>
                 </span>
-                <button
+                <motion.button
                   type="button"
                   aria-label="Next billing period"
                   disabled={
@@ -4015,8 +4617,14 @@ export default function Home() {
                     confirmingPeriodChange ||
                     pendingPeriodChange !== null
                   }
+                  whileTap={{ scale: 0.96 }}
+                  transition={APPLE_SNAPPY}
                   onClick={() => requestBillingPeriodStep("next")}
-                  className="inline-flex h-10 w-10 items-center justify-center rounded-md text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  className={`inline-flex h-10 w-10 items-center justify-center rounded-md disabled:cursor-not-allowed disabled:opacity-50 ${
+                    isNightMode
+                      ? "text-zinc-100 hover:bg-zinc-800"
+                      : "text-slate-800 hover:bg-slate-100"
+                  }`}
                 >
                   <svg
                     aria-hidden="true"
@@ -4032,7 +4640,7 @@ export default function Home() {
                       strokeLinejoin="round"
                     />
                   </svg>
-                </button>
+                </motion.button>
               </div>
             ) : (
               <span className="inline-flex min-h-12 w-full items-center justify-center rounded-full bg-slate-100 px-4 py-2 text-center text-sm font-semibold text-slate-800 ring-1 ring-slate-200 sm:w-auto">
@@ -4044,7 +4652,9 @@ export default function Home() {
         </section>
 
         <header className="flex flex-col gap-4">
-          <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">
+          <h1
+            className={`text-3xl font-semibold tracking-tight sm:text-4xl ${headingTextClass}`}
+          >
             Units
           </h1>
           {batchProgress ? (
@@ -4078,8 +4688,12 @@ export default function Home() {
             <p
               className={`rounded-xl px-4 py-3 text-sm ${
                 receiptNoticeIsError
-                  ? "border border-rose-200 bg-rose-50 text-rose-800"
-                  : "border border-emerald-200 bg-emerald-50 text-emerald-800"
+                  ? isNightMode
+                    ? "border border-red-800 bg-red-950/70 text-red-300"
+                    : "border border-rose-200 bg-rose-50 text-rose-800"
+                  : isNightMode
+                    ? "border border-emerald-800 bg-emerald-950/70 text-emerald-300"
+                    : "border border-emerald-200 bg-emerald-50 text-emerald-800"
               }`}
             >
               {receiptNoticeIsError
@@ -4089,10 +4703,20 @@ export default function Home() {
           ) : null}
           {!scanningReceipt &&
           (batchMatched.length > 0 || batchFailed.length > 0) ? (
-            <div className="rounded-xl border border-slate-200 bg-white px-4 py-4">
+            <div
+              className={`rounded-xl px-4 py-4 ${
+                isNightMode
+                  ? "border border-zinc-800 bg-[#1C1C1E]"
+                  : "border border-slate-200 bg-white"
+              } ${THEME_TRANSITION}`}
+            >
               {batchMatched.length > 0 ? (
                 <div>
-                  <p className="text-sm font-medium text-slate-800">
+                  <p
+                    className={`text-sm font-medium ${
+                      isNightMode ? "text-zinc-100" : "text-slate-800"
+                    }`}
+                  >
                     Matched Units
                   </p>
                   <div className="mt-2 flex flex-wrap gap-2">
@@ -4118,14 +4742,19 @@ export default function Home() {
                     {batchFailed.some(
                       (item) => item.errorType === "EXTERNAL_OVERLOAD",
                     ) ? (
-                      <button
+                      <motion.button
                         type="button"
-                        onClick={() => void retryServerFailedScans()}
+                        whileTap={{ scale: 0.96 }}
+                        transition={APPLE_SNAPPY}
+                        onClick={() => {
+                          triggerHaptic("light");
+                          void retryServerFailedScans();
+                        }}
                         disabled={scanningReceipt}
                         className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-60"
                       >
                         Retry Server Errors
-                      </button>
+                      </motion.button>
                     ) : null}
                   </div>
                   {(["EXTERNAL_OVERLOAD", "IMAGE_ERROR"] as const).map(
@@ -4199,94 +4828,87 @@ export default function Home() {
         </header>
 
         {loadError ? (
-          <p className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-            {formatAlert(loadError)}
-          </p>
+          <p className={errorBannerClass}>{formatAlert(loadError)}</p>
         ) : null}
 
         <div className="overflow-x-auto pb-1">
-          <div
-            role="tablist"
-            aria-label="Rent tiers"
-            className="flex w-max min-w-full gap-2 rounded-2xl bg-white p-2 shadow-sm ring-1 ring-slate-200 md:grid md:w-full md:grid-cols-3"
-          >
-            {RENT_TIERS.map((tier) => {
-              const count = units.filter((item) => item.baseRent === tier).length;
-              const selected = activeTier === tier;
-              if (isMobile) {
+          <LayoutGroup id="rent-tiers">
+            <div
+              role="tablist"
+              aria-label="Rent tiers"
+              className={`flex w-max min-w-full gap-2 rounded-2xl p-2 md:grid md:w-full md:grid-cols-3 ${cardShellClass}`}
+            >
+              {RENT_TIERS.map((tier) => {
+                const count = units.filter(
+                  (item) => item.baseRent === tier,
+                ).length;
+                const selected = activeTier === tier;
                 return (
                   <motion.button
                     key={tier}
                     type="button"
                     role="tab"
                     aria-selected={selected}
-                    whileTap={{ scale: 0.98 }}
-                    onClick={() => setActiveTier(tier)}
-                    className="relative min-h-12 min-w-[11.5rem] shrink-0 flex-1 overflow-hidden rounded-xl px-4 py-3 text-left"
+                    whileTap={{ scale: 0.96 }}
+                    transition={APPLE_SNAPPY}
+                    onClick={() => {
+                      triggerHaptic("selection");
+                      setActiveTier(tier);
+                    }}
+                    className="relative min-h-12 min-w-[11.5rem] shrink-0 flex-1 overflow-hidden rounded-xl px-4 py-3 text-left md:min-w-0"
                   >
                     {selected ? (
                       <motion.span
-                        layoutId="activeRentTab"
+                        layoutId="activeRentTierPill"
                         className="absolute inset-0 rounded-xl bg-slate-900"
-                        transition={{
-                          type: "spring",
-                          stiffness: 380,
-                          damping: 32,
-                        }}
+                        transition={APPLE_SNAPPY}
                       />
                     ) : null}
                     <span
                       className={`relative z-10 block text-sm font-medium opacity-80 ${
-                        selected ? "text-white" : "text-slate-700"
+                        selected
+                          ? "text-white"
+                          : isNightMode
+                            ? "text-zinc-300"
+                            : "text-slate-700"
                       }`}
                     >
                       Base rent
                     </span>
                     <span
                       className={`relative z-10 mt-1 flex items-baseline justify-between gap-3 ${
-                        selected ? "text-white" : "text-slate-700"
+                        selected
+                          ? "text-white"
+                          : isNightMode
+                            ? "text-zinc-100"
+                            : "text-slate-700"
                       }`}
                     >
-                      <span className="text-lg font-semibold">{peso(tier)}</span>
+                      <span className="text-lg font-semibold">
+                        {peso(tier)}
+                      </span>
                       <span className="text-xs">{count} units</span>
                     </span>
                   </motion.button>
                 );
-              }
-
-              return (
-                <button
-                  key={tier}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  onClick={() => setActiveTier(tier)}
-                  className={`min-h-12 min-w-[11.5rem] shrink-0 flex-1 rounded-xl px-4 py-3 text-left md:min-w-0 ${
-                    selected
-                      ? "bg-slate-900 text-white"
-                      : "text-slate-700 hover:bg-slate-100"
-                  }`}
-                >
-                  <span className="block text-sm font-medium opacity-80">
-                    Base rent
-                  </span>
-                  <span className="mt-1 flex items-baseline justify-between gap-3">
-                    <span className="text-lg font-semibold">{peso(tier)}</span>
-                    <span className="text-xs">{count} units</span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+              })}
+            </div>
+          </LayoutGroup>
         </div>
 
         {loading ? (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-[minmax(0,0.35fr)_minmax(0,0.65fr)]">
-            <div className="h-64 animate-pulse rounded-2xl bg-white ring-1 ring-slate-200" />
-            <div className="hidden h-64 animate-pulse rounded-2xl bg-white ring-1 ring-slate-200 md:block" />
+            <div
+              className={`h-64 animate-pulse rounded-2xl ${cardShellClass}`}
+            />
+            <div
+              className={`hidden h-64 animate-pulse rounded-2xl md:block ${cardShellClass}`}
+            />
           </div>
         ) : visibleUnits.length === 0 ? (
-          <p className="rounded-2xl bg-white px-6 py-16 text-center text-slate-500 ring-1 ring-slate-200">
+          <p
+            className={`rounded-2xl px-6 py-16 text-center ${mutedTextClass} ${cardShellClass}`}
+          >
             No units at {peso(activeTier)}.
           </p>
         ) : (
@@ -4300,127 +4922,134 @@ export default function Home() {
                   }
                   animate={{ opacity: 1, y: 0 }}
                   exit={reduceMotion ? undefined : { opacity: 0, y: -4 }}
-                  transition={{ duration: 0.22, ease: APPLE_EASE }}
+                  transition={APPLE_FLUID}
                   className="grid grid-cols-1 gap-4"
                 >
-                  {visibleUnits.map((item) => {
-                    const expanded = expandedUnitId === item.id;
-                    return (
-                      <motion.article
-                        key={item.id}
-                        whileTap={{ scale: 0.98 }}
-                        className="overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-slate-200"
-                      >
-                        <motion.button
-                          type="button"
-                          aria-expanded={expanded}
-                          whileTap={{ scale: 0.98 }}
-                          onClick={() =>
-                            setExpandedUnitId((current) =>
-                              current === item.id ? null : item.id,
-                            )
-                          }
-                          className="flex w-full items-center gap-3 px-4 py-3 text-left"
+                  <LayoutGroup id="unit-cards">
+                    {visibleUnits.map((item) => {
+                      const expanded = expandedUnitId === item.id;
+                      return (
+                        <motion.article
+                          key={item.id}
+                          layout="position"
+                          transition={APPLE_FLUID}
+                          whileTap={{ scale: 0.96 }}
+                          className={`overflow-hidden rounded-2xl ${cardShellClass}`}
                         >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <h2 className="text-lg font-semibold">
-                                {item.label}
-                              </h2>
-                              <PaymentStatusBadge
-                                status={item.paymentStatus}
-                                isMobile
-                                className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${statusTone(item.paymentStatus)}`}
-                              />
-                              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600">
-                                {item.status}
-                              </span>
-                            </div>
-                          </div>
-                          <motion.svg
-                            viewBox="0 0 20 20"
-                            fill="currentColor"
-                            aria-hidden="true"
-                            animate={{ rotate: expanded ? 180 : 0 }}
-                            transition={{
-                              duration: expanded ? 0.28 : 0.22,
-                              ease: APPLE_EASE,
+                          <motion.button
+                            type="button"
+                            aria-expanded={expanded}
+                            whileTap={{ scale: 0.96 }}
+                            transition={APPLE_SNAPPY}
+                            onClick={() => {
+                              triggerHaptic("light");
+                              setExpandedUnitId((current) =>
+                                current === item.id ? null : item.id,
+                              );
                             }}
-                            className="h-5 w-5 shrink-0 text-slate-500"
+                            className="flex w-full items-center gap-3 px-4 py-3 text-left"
                           >
-                            <path
-                              fillRule="evenodd"
-                              d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 11.17l3.71-3.94a.75.75 0 1 1 1.08 1.04l-4.25 4.5a.75.75 0 0 1-1.08 0l-4.25-4.5a.75.75 0 0 1 .02-1.06Z"
-                              clipRule="evenodd"
-                            />
-                          </motion.svg>
-                        </motion.button>
-                        <AnimatePresence initial={false}>
-                          {expanded ? (
-                            <motion.div
-                              key={`${item.id}-body`}
-                              initial={
-                                reduceMotion
-                                  ? false
-                                  : {
-                                      height: 0,
-                                      opacity: 0,
-                                      scale: 0.97,
-                                      y: -6,
-                                    }
-                              }
-                              animate={{
-                                height: "auto",
-                                opacity: 1,
-                                scale: 1,
-                                y: 0,
-                                transition: {
-                                  duration: 0.28,
-                                  ease: APPLE_EASE,
-                                },
-                              }}
-                              exit={
-                                reduceMotion
-                                  ? undefined
-                                  : {
-                                      height: 0,
-                                      opacity: 0,
-                                      scale: 0.98,
-                                      y: -4,
-                                      transition: {
-                                        duration: 0.22,
-                                        ease: APPLE_EASE,
-                                      },
-                                    }
-                              }
-                              className="overflow-hidden origin-top"
-                            >
-                              <div className="px-4 pb-4">
-                                {renderUnitEditor(item)}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h2 className="text-lg font-semibold">
+                                  {item.label}
+                                </h2>
+                                <PaymentStatusBadge
+                                  status={item.paymentStatus}
+                                  isMobile
+                                  className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${statusTone(item.paymentStatus, isNightMode)}`}
+                                />
+                                <span className={occupancyTone(isNightMode)}>
+                                  {item.status}
+                                </span>
                               </div>
-                            </motion.div>
-                          ) : null}
-                        </AnimatePresence>
-                      </motion.article>
-                    );
-                  })}
+                            </div>
+                            <motion.svg
+                              viewBox="0 0 20 20"
+                              fill="currentColor"
+                              aria-hidden="true"
+                              animate={{ rotate: expanded ? 180 : 0 }}
+                              transition={APPLE_SNAPPY}
+                              className="h-5 w-5 shrink-0 text-slate-500"
+                            >
+                              <path
+                                fillRule="evenodd"
+                                d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 11.17l3.71-3.94a.75.75 0 1 1 1.08 1.04l-4.25 4.5a.75.75 0 0 1-1.08 0l-4.25-4.5a.75.75 0 0 1 .02-1.06Z"
+                                clipRule="evenodd"
+                              />
+                            </motion.svg>
+                          </motion.button>
+                          <AnimatePresence initial={false}>
+                            {expanded ? (
+                              <motion.div
+                                key={`${item.id}-body`}
+                                initial={
+                                  reduceMotion
+                                    ? false
+                                    : {
+                                        height: 0,
+                                        opacity: 0,
+                                        y: -4,
+                                      }
+                                }
+                                animate={{
+                                  height: "auto",
+                                  opacity: 1,
+                                  y: 0,
+                                  transition: APPLE_FLUID,
+                                }}
+                                exit={
+                                  reduceMotion
+                                    ? undefined
+                                    : {
+                                        height: 0,
+                                        opacity: 0,
+                                        y: -4,
+                                        transition: {
+                                          ...APPLE_FLUID,
+                                          stiffness: 340,
+                                        },
+                                      }
+                                }
+                                className="overflow-hidden origin-top"
+                              >
+                                <div className="px-4 pb-4">
+                                  {renderUnitEditor(item)}
+                                </div>
+                              </motion.div>
+                            ) : null}
+                          </AnimatePresence>
+                        </motion.article>
+                      );
+                    })}
+                  </LayoutGroup>
                 </motion.div>
               </AnimatePresence>
             </section>
 
             <section className="hidden md:grid md:grid-cols-[minmax(0,0.35fr)_minmax(0,0.65fr)] md:items-start md:gap-4">
-              <div className="max-h-[calc(100vh-8rem)] space-y-2 overflow-y-auto rounded-2xl bg-white p-2 shadow-sm ring-1 ring-slate-200">
+              <div
+                className={`max-h-[calc(100vh-8rem)] space-y-2 overflow-y-auto rounded-2xl p-2 ${cardShellClass}`}
+              >
                 {visibleUnits.map((item) => {
                   const selected = item.id === selectedDesktopUnitId;
                   return (
-                    <button
+                    <motion.button
                       key={item.id}
                       type="button"
-                      onClick={() => setSelectedDesktopUnitId(item.id)}
-                      className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-3 text-left transition ${
+                      layout="position"
+                      transition={APPLE_FLUID}
+                      whileTap={{ scale: 0.96 }}
+                      onClick={() => {
+                        triggerHaptic("selection");
+                        setSelectedDesktopUnitId(item.id);
+                      }}
+                      className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-3 text-left ${
                         selected
                           ? "bg-slate-900 text-white ring-2 ring-slate-900"
-                          : "bg-slate-50 text-slate-900 hover:bg-slate-100 ring-1 ring-transparent"
+                          : isNightMode
+                            ? "bg-[#2C2C2E] text-zinc-100 ring-1 ring-transparent hover:bg-zinc-800"
+                            : "bg-slate-50 text-slate-900 ring-1 ring-transparent hover:bg-slate-100"
                       }`}
                     >
                       <span className="min-w-0">
@@ -4439,29 +5068,35 @@ export default function Home() {
                         className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${
                           selected
                             ? "bg-white/10 text-white ring-white/20"
-                            : statusTone(item.paymentStatus)
+                            : statusTone(item.paymentStatus, isNightMode)
                         }`}
                       >
                         {item.paymentStatus}
                       </span>
-                    </button>
+                    </motion.button>
                   );
                 })}
               </div>
 
-              <div className="sticky top-4 rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200">
+              <div className={`sticky top-4 rounded-2xl p-5 ${cardShellClass}`}>
                 {selectedDesktopUnit ? (
                   <>
-                    <div className="mb-5 flex flex-wrap items-center gap-2 border-b border-slate-100 pb-4">
-                      <h2 className="text-xl font-semibold tracking-tight">
+                    <div
+                      className={`mb-5 flex flex-wrap items-center gap-2 border-b pb-4 ${
+                        isNightMode ? "border-zinc-800" : "border-slate-100"
+                      }`}
+                    >
+                      <h2
+                        className={`text-xl font-semibold tracking-tight ${headingTextClass}`}
+                      >
                         {selectedDesktopUnit.label}
                       </h2>
                       <PaymentStatusBadge
                         status={selectedDesktopUnit.paymentStatus}
                         isMobile={false}
-                        className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${statusTone(selectedDesktopUnit.paymentStatus)}`}
+                        className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${statusTone(selectedDesktopUnit.paymentStatus, isNightMode)}`}
                       />
-                      <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600">
+                      <span className={occupancyTone(isNightMode)}>
                         {selectedDesktopUnit.status}
                       </span>
                     </div>
@@ -4477,7 +5112,7 @@ export default function Home() {
           </>
         )}
 
-        <section className="rounded-2xl bg-white p-5 shadow-sm ring-1 ring-slate-200 sm:p-6">
+        <section className={`rounded-2xl p-5 sm:p-6 ${cardShellClass}`}>
           <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
             <div>
               <h2 className="text-xl font-semibold tracking-tight">
@@ -4499,7 +5134,7 @@ export default function Home() {
             onSubmit={(event) => void addExpense(event)}
             className="mt-5 grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_9rem_auto] md:items-end"
           >
-            <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+            <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
               Description
               <input
                 value={description}
@@ -4508,7 +5143,7 @@ export default function Home() {
                 className={fieldClass}
               />
             </label>
-            <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+            <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
               Amount
               <input
                 type="number"
@@ -4566,19 +5201,27 @@ export default function Home() {
           )}
         </section>
 
-        <section className="rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200 sm:p-6">
+        <section className={`rounded-2xl p-4 sm:p-6 ${cardShellClass}`}>
           <div>
-            <h2 className="text-xl font-semibold tracking-tight">
+            <h2
+              className={`text-xl font-semibold tracking-tight ${
+                isNightMode ? "text-white" : "text-slate-900"
+              }`}
+            >
               Payment Ledger
             </h2>
-            <p className="mt-1 text-sm text-slate-500">
+            <p
+              className={`mt-1 text-sm ${
+                isNightMode ? "text-zinc-400" : "text-slate-500"
+              }`}
+            >
               All payments are listed below. Use search or month to narrow the
               list.
             </p>
           </div>
 
           <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_12rem_auto] sm:items-end">
-            <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+            <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
               Search
               <input
                 type="search"
@@ -4588,7 +5231,7 @@ export default function Home() {
                 className={fieldClass}
               />
             </label>
-            <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+            <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
               Month
               <select
                 value={ledgerMonth}
@@ -4622,36 +5265,67 @@ export default function Home() {
           </div>
 
           {ledger.length === 0 ? (
-            <p className="mt-5 rounded-xl bg-slate-50 px-4 py-6 text-sm text-slate-500">
+            <p
+              className={`mt-5 rounded-xl px-4 py-6 text-sm ${
+                isNightMode
+                  ? "bg-[#2C2C2E] text-zinc-400"
+                  : "bg-slate-50 text-slate-500"
+              }`}
+            >
               No payments recorded yet.
             </p>
           ) : filteredLedger.length === 0 ? (
-            <p className="mt-5 rounded-xl bg-slate-50 px-4 py-6 text-sm text-slate-500">
+            <p
+              className={`mt-5 rounded-xl px-4 py-6 text-sm ${
+                isNightMode
+                  ? "bg-[#2C2C2E] text-zinc-400"
+                  : "bg-slate-50 text-slate-500"
+              }`}
+            >
               No matching payments.
             </p>
           ) : (
-            <div className="mt-5 max-h-80 overflow-y-auto rounded-xl border border-slate-100">
-              <ul className="divide-y divide-slate-100">
+            <div
+              className={`mt-5 max-h-80 overflow-y-auto rounded-xl border ${
+                isNightMode ? "border-zinc-800" : "border-slate-100"
+              }`}
+            >
+              <LayoutGroup id="payment-ledger">
+              <ul
+                className={`divide-y ${
+                  isNightMode ? "divide-zinc-800" : "divide-slate-100"
+                }`}
+              >
                 {filteredLedger.map((entry) => {
                   const expanded = expandedPaymentId === entry.id;
+                  const ledgerLabelClass = isNightMode
+                    ? "text-zinc-400"
+                    : "text-slate-500";
+                  const ledgerValueClass = isNightMode
+                    ? "font-medium text-white"
+                    : "font-medium text-slate-900";
                   const expandedDetails = (
-                    <div className="space-y-3 border-t border-slate-100 px-4 pb-3 pt-3">
+                    <div
+                      className={`space-y-3 border-t px-4 pb-3 pt-3 ${
+                        isNightMode ? "border-zinc-800" : "border-slate-100"
+                      }`}
+                    >
                       <dl className="grid grid-cols-1 gap-2 text-sm sm:grid-cols-2">
                         <div>
-                          <dt className="text-slate-500">Date paid</dt>
-                          <dd className="font-medium">
+                          <dt className={ledgerLabelClass}>Date paid</dt>
+                          <dd className={ledgerValueClass}>
                             {formatExpenseDate(entry.datePaid)}
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-slate-500">Billing period</dt>
-                          <dd className="font-medium">
+                          <dt className={ledgerLabelClass}>Billing period</dt>
+                          <dd className={ledgerValueClass}>
                             {entry.billingPeriod ?? "—"}
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-slate-500">Rent paid</dt>
-                          <dd className="font-medium">
+                          <dt className={ledgerLabelClass}>Rent paid</dt>
+                          <dd className={ledgerValueClass}>
                             {formatMaybePeso(
                               entry.rentPaid ?? entry.baseRent,
                               entry.wholeNumber,
@@ -4659,8 +5333,8 @@ export default function Home() {
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-slate-500">Electricity paid</dt>
-                          <dd className="font-medium">
+                          <dt className={ledgerLabelClass}>Electricity paid</dt>
+                          <dd className={ledgerValueClass}>
                             {formatMaybePeso(
                               entry.electricityCharge,
                               entry.wholeNumber,
@@ -4668,8 +5342,8 @@ export default function Home() {
                           </dd>
                         </div>
                         <div className="sm:col-span-2">
-                          <dt className="text-slate-500">Consumed kWh</dt>
-                          <dd className="font-medium">
+                          <dt className={ledgerLabelClass}>Consumed kWh</dt>
+                          <dd className={ledgerValueClass}>
                             {formatConsumedKwhLine(
                               entry.consumedKwh,
                               entry.electricityRate,
@@ -4679,8 +5353,8 @@ export default function Home() {
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-slate-500">Total amount paid</dt>
-                          <dd className="font-medium">
+                          <dt className={ledgerLabelClass}>Total amount paid</dt>
+                          <dd className={ledgerValueClass}>
                             {formatMaybePeso(
                               entry.amountPaid ?? entry.totalPaid,
                               entry.wholeNumber,
@@ -4688,12 +5362,16 @@ export default function Home() {
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-slate-500">Payment method</dt>
-                          <dd className="font-medium">{entry.paymentMethod}</dd>
+                          <dt className={ledgerLabelClass}>Payment method</dt>
+                          <dd className={ledgerValueClass}>
+                            {entry.paymentMethod}
+                          </dd>
                         </div>
                         <div>
-                          <dt className="text-slate-500">Received by</dt>
-                          <dd className="font-medium">{entry.receivedBy}</dd>
+                          <dt className={ledgerLabelClass}>Received by</dt>
+                          <dd className={ledgerValueClass}>
+                            {entry.receivedBy}
+                          </dd>
                         </div>
                       </dl>
                       {entry.receiptUrl ? (
@@ -4704,7 +5382,13 @@ export default function Home() {
                           onOpen={() => setReceiptPreview(entry.receiptUrl)}
                         />
                       ) : (
-                        <p className="text-sm text-slate-400">No receipt</p>
+                        <p
+                          className={`text-sm ${
+                            isNightMode ? "text-zinc-400" : "text-slate-400"
+                          }`}
+                        >
+                          No receipt
+                        </p>
                       )}
                       {isAdmin ? (
                         <div className="flex flex-wrap gap-2">
@@ -4740,37 +5424,63 @@ export default function Home() {
                   );
 
                   return (
-                    <li key={entry.id} className="hover:bg-slate-50">
-                      <button
+                    <motion.li
+                      key={entry.id}
+                      layout="position"
+                      transition={APPLE_FLUID}
+                      className={
+                        isNightMode
+                          ? "hover:bg-zinc-800/60"
+                          : "hover:bg-slate-50"
+                      }
+                    >
+                      <motion.button
                         type="button"
                         aria-expanded={expanded}
-                        onClick={() =>
+                        whileTap={{ scale: 0.96 }}
+                        transition={APPLE_SNAPPY}
+                        onClick={() => {
+                          triggerHaptic("light");
                           setExpandedPaymentId((current) =>
                             current === entry.id ? null : entry.id,
-                          )
-                        }
+                          );
+                        }}
                         className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left"
                       >
                         <div className="min-w-0">
-                          <p className="truncate font-semibold text-slate-900">
+                          <p
+                            className={`truncate font-semibold ${
+                              isNightMode ? "text-white" : "text-slate-900"
+                            }`}
+                          >
                             {entry.unitName}
                           </p>
-                          <p className="mt-0.5 truncate text-sm text-slate-500">
+                          <p
+                            className={`mt-0.5 truncate text-sm ${
+                              isNightMode ? "text-zinc-400" : "text-slate-500"
+                            }`}
+                          >
                             {entry.billingPeriod?.trim() || "—"}
                           </p>
                         </div>
                         <div className="flex shrink-0 items-center gap-2">
-                          <p className="font-semibold text-slate-900">
+                          <p
+                            className={`font-semibold ${
+                              isNightMode ? "text-white" : "text-slate-900"
+                            }`}
+                          >
                             {formatMaybePeso(
                               entry.totalPaid,
                               entry.wholeNumber,
                             )}
                           </p>
-                          <svg
+                          <motion.svg
                             aria-hidden="true"
                             viewBox="0 0 20 20"
-                            className={`h-4 w-4 text-slate-500 transition-transform duration-200 ${
-                              expanded ? "rotate-180" : "rotate-0"
+                            animate={{ rotate: expanded ? 180 : 0 }}
+                            transition={APPLE_SNAPPY}
+                            className={`h-4 w-4 ${
+                              isNightMode ? "text-white" : "text-slate-900"
                             }`}
                             fill="none"
                             stroke="currentColor"
@@ -4781,52 +5491,69 @@ export default function Home() {
                               strokeLinecap="round"
                               strokeLinejoin="round"
                             />
-                          </svg>
+                          </motion.svg>
                         </div>
-                      </button>
-                      {isMobile ? (
-                        <AnimatePresence initial={false}>
-                          {expanded ? (
-                            <motion.div
-                              key={`${entry.id}-details`}
-                              initial={{ height: 0, opacity: 0 }}
-                              animate={{ height: "auto", opacity: 1 }}
-                              exit={{ height: 0, opacity: 0 }}
-                              transition={{
-                                duration: 0.2,
-                                ease: APPLE_EASE,
-                              }}
-                              className="overflow-hidden"
-                            >
-                              {expandedDetails}
-                            </motion.div>
-                          ) : null}
-                        </AnimatePresence>
-                      ) : expanded ? (
-                        expandedDetails
-                      ) : null}
-                    </li>
+                      </motion.button>
+                      <AnimatePresence initial={false}>
+                        {expanded ? (
+                          <motion.div
+                            key={`${entry.id}-details`}
+                            initial={
+                              reduceMotion
+                                ? false
+                                : { height: 0, opacity: 0, y: -4 }
+                            }
+                            animate={{
+                              height: "auto",
+                              opacity: 1,
+                              y: 0,
+                              transition: APPLE_FLUID,
+                            }}
+                            exit={
+                              reduceMotion
+                                ? undefined
+                                : {
+                                    height: 0,
+                                    opacity: 0,
+                                    y: -4,
+                                    transition: {
+                                      ...APPLE_FLUID,
+                                      stiffness: 340,
+                                    },
+                                  }
+                            }
+                            className="overflow-hidden"
+                          >
+                            {expandedDetails}
+                          </motion.div>
+                        ) : null}
+                      </AnimatePresence>
+                    </motion.li>
                   );
                 })}
               </ul>
+              </LayoutGroup>
             </div>
           )}
         </section>
 
       </main>
 
-      {selectedLedgerEntry ? (
-        <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/40 p-4 sm:items-center"
-          onClick={() => setSelectedLedgerEntry(null)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="ledger-detail-title"
-            className="w-full max-w-lg rounded-2xl bg-white p-5 shadow-lg"
-            onClick={(event) => event.stopPropagation()}
+      <AnimatePresence>
+        {selectedLedgerEntry ? (
+          <AppleModalBackdrop
+            isNightMode={isNightMode}
+            key="ledger-detail-modal"
+            zClass="z-50"
+            panelClassName="w-full max-w-lg"
+            onDismiss={() => setSelectedLedgerEntry(null)}
           >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="ledger-detail-title"
+              className={`w-full ${modalPanelClass}`}
+            >
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 id="ledger-detail-title" className="text-xl font-semibold">
@@ -4865,20 +5592,30 @@ export default function Home() {
                     </button>
                   </>
                 ) : null}
-                <button
+                <motion.button
                   type="button"
-                  onClick={() => setSelectedLedgerEntry(null)}
+                  whileTap={{ scale: 0.96 }}
+                  transition={APPLE_SNAPPY}
+                  onClick={() => {
+                    triggerHaptic("light");
+                    setSelectedLedgerEntry(null);
+                  }}
                   className={primaryButtonClass}
                 >
                   Close
-                </button>
+                </motion.button>
               </div>
             </div>
             <div className="mt-5 flex flex-col gap-4 sm:flex-row">
               {selectedLedgerEntry.receiptUrl ? (
-                <button
+                <motion.button
                   type="button"
-                  onClick={() => setReceiptPreview(selectedLedgerEntry.receiptUrl)}
+                  whileTap={{ scale: 0.96 }}
+                  transition={APPLE_SNAPPY}
+                  onClick={() => {
+                    triggerHaptic("medium");
+                    setReceiptPreview(selectedLedgerEntry.receiptUrl);
+                  }}
                   className="h-28 w-full overflow-hidden rounded-xl ring-1 ring-slate-200 sm:h-36 sm:w-36"
                 >
                   <img
@@ -4886,7 +5623,7 @@ export default function Home() {
                     alt={`Receipt for ${selectedLedgerEntry.unitName}`}
                     className="h-full w-full object-cover"
                   />
-                </button>
+                </motion.button>
               ) : (
                 <div className="flex h-28 w-full items-center justify-center rounded-xl bg-slate-50 text-sm text-slate-400 ring-1 ring-slate-200 sm:h-36 sm:w-36">
                   No receipt
@@ -4950,34 +5687,57 @@ export default function Home() {
                 </div>
               </dl>
             </div>
-          </div>
-        </div>
-      ) : null}
+            </div>
+          </AppleModalBackdrop>
+        ) : null}
+      </AnimatePresence>
 
-      {historyOpen ? (
-        <div
-          className="fixed inset-0 z-50 bg-slate-900/40"
-          onClick={() => {
-            setReceiptPreview(null);
-            setHistoryOpen(false);
-          }}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="payment-history-title"
-            className="flex h-full w-full flex-col bg-slate-100"
-            onClick={(event) => event.stopPropagation()}
+      <AnimatePresence>
+        {historyOpen ? (
+          <motion.div
+            key="payment-history-modal"
+            className={`fixed inset-0 z-50 backdrop-blur-sm ${
+              isNightMode ? "bg-black/70" : "bg-slate-900/40"
+            }`}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={APPLE_MODAL}
+            onClick={() => {
+              setReceiptPreview(null);
+              setHistoryOpen(false);
+            }}
           >
-            <div className="flex items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-4">
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="payment-history-title"
+              className={`flex h-full w-full flex-col backdrop-blur-xl ${
+                isNightMode
+                  ? "bg-black/95 text-zinc-100"
+                  : "bg-slate-100/95"
+              } ${THEME_TRANSITION}`}
+              initial={{ opacity: 0, scale: 0.94, y: 16 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={APPLE_MODAL}
+              onClick={(event) => event.stopPropagation()}
+            >
+            <div
+              className={`flex items-center justify-between gap-3 border-b px-5 py-4 ${
+                isNightMode
+                  ? "border-zinc-800 bg-[#1C1C1E]"
+                  : "border-slate-200 bg-white"
+              } ${THEME_TRANSITION}`}
+            >
               <div>
                 <h2
                   id="payment-history-title"
-                  className="text-xl font-semibold tracking-tight"
+                  className={`text-xl font-semibold tracking-tight ${headingTextClass}`}
                 >
                   {selectedUnitName ?? "Payment History"}
                 </h2>
-                <p className="mt-1 text-sm text-slate-500">
+                <p className={`mt-1 text-sm ${mutedTextClass}`}>
                   Payment history for this unit, newest first.
                 </p>
               </div>
@@ -4994,17 +5754,29 @@ export default function Home() {
             </div>
             <div className="flex-1 overflow-y-auto px-5 py-4">
               {historyLoading ? (
-                <div className="h-24 animate-pulse rounded-xl bg-white" />
+                <div
+                  className={`h-24 animate-pulse rounded-xl ${
+                    isNightMode ? "bg-[#2C2C2E]" : "bg-white"
+                  }`}
+                />
               ) : historyError ? (
-                <p className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+                <p className={errorBannerClass}>
                   {formatAlert(historyError)}
                 </p>
               ) : paymentHistory.length === 0 ? (
-                <p className="rounded-xl bg-white px-4 py-6 text-sm text-slate-500 ring-1 ring-slate-200">
+                <p
+                  className={`rounded-xl px-4 py-6 text-sm ${mutedTextClass} ${cardShellClass}`}
+                >
                   No payments recorded for {selectedUnitName ?? "this unit"} yet.
                 </p>
               ) : (
-                <ul className="divide-y divide-slate-200 overflow-hidden rounded-2xl bg-white ring-1 ring-slate-200">
+                <ul
+                  className={`divide-y overflow-hidden rounded-2xl ${
+                    isNightMode
+                      ? "divide-zinc-800 bg-[#1C1C1E] ring-1 ring-zinc-800"
+                      : "divide-slate-200 bg-white ring-1 ring-slate-200"
+                  } ${THEME_TRANSITION}`}
+                >
                   {paymentHistory.map((record) => (
                     <li
                       key={record.id}
@@ -5012,9 +5784,14 @@ export default function Home() {
                     >
                       <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
                         {record.receiptUrl ? (
-                          <button
+                          <motion.button
                             type="button"
-                            onClick={() => setReceiptPreview(record.receiptUrl)}
+                            whileTap={{ scale: 0.96 }}
+                            transition={APPLE_SNAPPY}
+                            onClick={() => {
+                              triggerHaptic("medium");
+                              setReceiptPreview(record.receiptUrl);
+                            }}
                             className="h-16 w-16 shrink-0 overflow-hidden rounded-lg ring-1 ring-slate-200"
                           >
                             <img
@@ -5022,7 +5799,7 @@ export default function Home() {
                               alt={`Receipt for ${record.unitName}`}
                               className="h-full w-full object-cover"
                             />
-                          </button>
+                          </motion.button>
                         ) : (
                           <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-lg bg-slate-50 text-center text-xs text-slate-400 ring-1 ring-slate-200">
                             No receipt
@@ -5131,221 +5908,220 @@ export default function Home() {
                 </ul>
               )}
             </div>
-          </div>
-        </div>
-      ) : null}
-      {pendingPeriodChange
-        ? (() => {
-            const dialog = (
-              <div
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="confirm-period-title"
-                className="w-full max-w-md rounded-2xl border border-amber-200/80 bg-white p-5 shadow-xl"
-                onClick={(event) => event.stopPropagation()}
-              >
-                <h2
-                  id="confirm-period-title"
-                  className="text-xl font-semibold tracking-tight text-slate-900"
-                >
-                  Confirm Billing Period Change
-                </h2>
-                <p className="mt-2 text-sm text-slate-700">
-                  Switch billing period from{" "}
-                  <span className="font-semibold">
-                    {pendingPeriodChange.from}
-                  </span>{" "}
-                  to{" "}
-                  <span className="font-semibold">
-                    {pendingPeriodChange.to}
-                  </span>
-                  ?
-                </p>
-                {pendingPeriodChange.direction === "next" ? (
-                  <label className="mt-4 flex items-start gap-3 rounded-xl bg-amber-50 px-3 py-3 text-sm text-amber-950 ring-1 ring-amber-200">
-                    <input
-                      type="checkbox"
-                      checked={periodResetChecked}
-                      onChange={(event) =>
-                        setPeriodResetChecked(event.target.checked)
-                      }
-                      className="mt-1 h-4 w-4 rounded border-slate-300"
-                    />
-                    <span>
-                      Start new month (roll over Current kWh → Previous kWh,
-                      clear Electricity Rate, and reset occupied units to
-                      Unpaid)
-                    </span>
-                  </label>
-                ) : (
-                  <p className="mt-4 rounded-xl bg-slate-50 px-3 py-3 text-sm text-slate-600 ring-1 ring-slate-200">
-                    Stepping back only updates the active billing period label.
-                    It will not wipe existing meter readings or payment
-                    statuses.
-                  </p>
-                )}
-                <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-end">
-                  <button
-                    type="button"
-                    disabled={confirmingPeriodChange}
-                    onClick={() => setPendingPeriodChange(null)}
-                    className={secondaryButtonClass}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={confirmingPeriodChange}
-                    onClick={() => void confirmBillingPeriodChange()}
-                    className={`${primaryButtonClass} disabled:cursor-not-allowed disabled:bg-slate-400`}
-                  >
-                    {confirmingPeriodChange ? "Updating…" : "Confirm Change"}
-                  </button>
-                </div>
-              </div>
-            );
-
-            if (isMobile) {
-              return (
-                <div className="fixed inset-0 z-[55] flex items-end justify-center bg-slate-900/40 p-4 sm:items-center">
-                  <AnimatePresence>
-                    <motion.div
-                      key="period-change-modal"
-                      initial={{ opacity: 0, y: 24 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: 16 }}
-                      transition={{ duration: 0.2, ease: APPLE_EASE }}
-                      className="w-full max-w-md"
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      {dialog}
-                    </motion.div>
-                  </AnimatePresence>
-                </div>
-              );
+            </motion.div>
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+      <AnimatePresence>
+        {pendingPeriodChange ? (
+          <AppleModalBackdrop
+            isNightMode={isNightMode}
+            key="period-change-modal"
+            onDismiss={
+              confirmingPeriodChange
+                ? undefined
+                : () => setPendingPeriodChange(null)
             }
-
-            return (
-              <div
-                className="fixed inset-0 z-[55] flex items-end justify-center bg-slate-900/40 p-4 sm:items-center"
-                onClick={() => {
-                  if (!confirmingPeriodChange) {
-                    setPendingPeriodChange(null);
-                  }
-                }}
-              >
-                {dialog}
-              </div>
-            );
-          })()
-        : null}
-
-      {pendingPaidUnitId
-        ? (() => {
-            const pendingUnit = units.find(
-              (unit) => unit.id === pendingPaidUnitId,
-            );
-            if (!pendingUnit) {
-              return null;
-            }
-            const totalPaidValue = Number(pendingUnit.amountPaid);
-            return (
-              <div
-                className="fixed inset-0 z-[55] flex items-end justify-center bg-slate-900/35 p-4 backdrop-blur-sm sm:items-center"
-                onClick={() => {
-                  if (!confirmingPaid) {
-                    setPendingPaidUnitId(null);
-                  }
-                }}
-              >
-                <div
-                  role="dialog"
-                  aria-modal="true"
-                  aria-labelledby="confirm-paid-title"
-                  className="w-full max-w-md rounded-2xl border border-white/40 bg-white/75 p-5 shadow-xl backdrop-blur-xl"
-                  onClick={(event) => event.stopPropagation()}
-                >
-                  <h2
-                    id="confirm-paid-title"
-                    className="text-xl font-semibold tracking-tight text-slate-900"
-                  >
-                    Confirm payment
-                  </h2>
-                  <p className="mt-1 text-sm text-slate-600">
-                    Double-check these details before saving.
-                  </p>
-                  <dl className="mt-5 grid grid-cols-1 gap-3 text-sm">
-                    <div>
-                      <dt className="text-slate-500">Unit name</dt>
-                      <dd className="font-semibold text-slate-900">
-                        {pendingUnit.label}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-slate-500">Billing period</dt>
-                      <dd className="font-medium text-slate-900">
-                        {pendingUnit.billingPeriod.trim() || "—"}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-slate-500">Total paid</dt>
-                      <dd className="font-semibold text-slate-900">
-                        {Number.isFinite(totalPaidValue)
-                          ? formatMaybePeso(totalPaidValue)
-                          : "—"}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-slate-500">Payment method</dt>
-                      <dd className="font-medium text-slate-900">
-                        {pendingUnit.paymentMethod || "—"}
-                      </dd>
-                    </div>
-                  </dl>
-                  <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-end">
-                    <button
-                      type="button"
-                      disabled={confirmingPaid}
-                      onClick={() => setPendingPaidUnitId(null)}
-                      className={secondaryButtonClass}
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      disabled={confirmingPaid}
-                      onClick={() => {
-                        unlockAudio(audioCtxRef);
-                        void confirmStaffMarkAsPaid();
-                      }}
-                      className={`${primaryButtonClass} disabled:cursor-not-allowed disabled:bg-slate-400`}
-                    >
-                      {confirmingPaid ? "Saving…" : "Confirm Payment"}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            );
-          })()
-        : null}
-
-      {paymentEditDraft ? (
-        <div
-          className="fixed inset-0 z-[55] flex items-end justify-center bg-slate-900/40 p-4 sm:items-center"
-          onClick={() => {
-            if (!savingPaymentEdit) {
-              setPaymentEditDraft(null);
-              setPaymentEditError(null);
-            }
-          }}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="edit-payment-title"
-            className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-5 shadow-lg"
-            onClick={(event) => event.stopPropagation()}
           >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="confirm-period-title"
+              className={`w-full ${modalPanelClass} ${isNightMode ? 'border-amber-800' : 'border-amber-200/80'}`}
+            >
+              <h2
+                id="confirm-period-title"
+                className={`text-xl font-semibold tracking-tight ${headingTextClass}`}
+              >
+                Confirm Billing Period Change
+              </h2>
+              <p className={`mt-2 text-sm ${labelTextClass}`}>
+                Switch billing period from{" "}
+                <span className="font-semibold">
+                  {pendingPeriodChange.from}
+                </span>{" "}
+                to{" "}
+                <span className="font-semibold">
+                  {pendingPeriodChange.to}
+                </span>
+                ?
+              </p>
+              {pendingPeriodChange.direction === "next" ? (
+                <label className="mt-4 flex items-start gap-3 rounded-xl bg-amber-50 px-3 py-3 text-sm text-amber-950 ring-1 ring-amber-200">
+                  <input
+                    type="checkbox"
+                    checked={periodResetChecked}
+                    onChange={(event) =>
+                      setPeriodResetChecked(event.target.checked)
+                    }
+                    className="mt-1 h-4 w-4 rounded border-slate-300"
+                  />
+                  <span>
+                    Start new month (roll over Current kWh → Previous kWh,
+                    clear Electricity Rate, and reset occupied units to
+                    Unpaid)
+                  </span>
+                </label>
+              ) : (
+                <p className="mt-4 rounded-xl bg-slate-50 px-3 py-3 text-sm text-slate-600 ring-1 ring-slate-200">
+                  Stepping back only updates the active billing period label.
+                  It will not wipe existing meter readings or payment
+                  statuses.
+                </p>
+              )}
+              <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-end">
+                <motion.button
+                  type="button"
+                  disabled={confirmingPeriodChange}
+                  whileTap={{ scale: 0.96 }}
+                  transition={APPLE_SNAPPY}
+                  onClick={() => {
+                    triggerHaptic("light");
+                    setPendingPeriodChange(null);
+                  }}
+                  className={secondaryButtonClass}
+                >
+                  Cancel
+                </motion.button>
+                <motion.button
+                  type="button"
+                  disabled={confirmingPeriodChange}
+                  whileTap={{ scale: 0.96 }}
+                  transition={APPLE_SNAPPY}
+                  onClick={() => {
+                    triggerHaptic("light");
+                    void confirmBillingPeriodChange();
+                  }}
+                  className={`${primaryButtonClass} disabled:cursor-not-allowed disabled:bg-slate-400`}
+                >
+                  {confirmingPeriodChange ? "Updating…" : "Confirm Change"}
+                </motion.button>
+              </div>
+            </div>
+          </AppleModalBackdrop>
+        ) : null}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {pendingPaidUnitId
+          ? (() => {
+              const pendingUnit = units.find(
+                (unit) => unit.id === pendingPaidUnitId,
+              );
+              if (!pendingUnit) {
+                return null;
+              }
+              const totalPaidValue = Number(pendingUnit.amountPaid);
+              return (
+                <AppleModalBackdrop
+                  isNightMode={isNightMode}
+                  key="confirm-paid-modal"
+                  onDismiss={
+                    confirmingPaid
+                      ? undefined
+                      : () => setPendingPaidUnitId(null)
+                  }
+                >
+                  <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="confirm-paid-title"
+                    className={`w-full ${modalPanelClass}`}
+                  >
+                    <h2
+                      id="confirm-paid-title"
+                      className={`text-xl font-semibold tracking-tight ${headingTextClass}`}
+                    >
+                      Confirm payment
+                    </h2>
+                    <p className={`mt-1 text-sm ${mutedTextClass}`}>
+                      Double-check these details before saving.
+                    </p>
+                    <dl className="mt-5 grid grid-cols-1 gap-3 text-sm">
+                      <div>
+                        <dt className="text-slate-500">Unit name</dt>
+                        <dd className="font-semibold text-slate-900">
+                          {pendingUnit.label}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-500">Billing period</dt>
+                        <dd className="font-medium text-slate-900">
+                          {pendingUnit.billingPeriod.trim() || "—"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-500">Total paid</dt>
+                        <dd className="font-semibold text-slate-900">
+                          {Number.isFinite(totalPaidValue)
+                            ? formatMaybePeso(totalPaidValue)
+                            : "—"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-500">Payment method</dt>
+                        <dd className="font-medium text-slate-900">
+                          {pendingUnit.paymentMethod || "—"}
+                        </dd>
+                      </div>
+                    </dl>
+                    <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-end">
+                      <motion.button
+                        type="button"
+                        disabled={confirmingPaid}
+                        whileTap={{ scale: 0.96 }}
+                        transition={APPLE_SNAPPY}
+                        onClick={() => {
+                          triggerHaptic("light");
+                          setPendingPaidUnitId(null);
+                        }}
+                        className={secondaryButtonClass}
+                      >
+                        Cancel
+                      </motion.button>
+                      <motion.button
+                        type="button"
+                        disabled={confirmingPaid}
+                        whileTap={{ scale: 0.96 }}
+                        transition={APPLE_SNAPPY}
+                        onClick={() => {
+                          triggerHaptic("light");
+                          unlockAudio(audioCtxRef);
+                          void confirmStaffMarkAsPaid();
+                        }}
+                        className={`${primaryButtonClass} disabled:cursor-not-allowed disabled:bg-slate-400`}
+                      >
+                        {confirmingPaid ? "Saving…" : "Confirm Payment"}
+                      </motion.button>
+                    </div>
+                  </div>
+                </AppleModalBackdrop>
+              );
+            })()
+          : null}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {paymentEditDraft ? (
+          <AppleModalBackdrop
+            isNightMode={isNightMode}
+            key="edit-payment-modal"
+            panelClassName="max-h-[90vh] w-full max-w-lg overflow-y-auto"
+            onDismiss={
+              savingPaymentEdit
+                ? undefined
+                : () => {
+                    setPaymentEditDraft(null);
+                    setPaymentEditError(null);
+                  }
+            }
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="edit-payment-title"
+              className={`w-full ${modalPanelClass}`}
+            >
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2
@@ -5371,7 +6147,7 @@ export default function Home() {
               </button>
             </div>
             <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+              <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
                 Base rent
                 <input
                   type="number"
@@ -5389,7 +6165,7 @@ export default function Home() {
                   className={fieldClass}
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+              <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
                 Rent paid
                 <input
                   type="number"
@@ -5407,7 +6183,7 @@ export default function Home() {
                   className={fieldClass}
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+              <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
                 Electricity paid
                 <input
                   type="number"
@@ -5425,7 +6201,7 @@ export default function Home() {
                   className={fieldClass}
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+              <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
                 Consumed kWh
                 <input
                   type="number"
@@ -5443,7 +6219,7 @@ export default function Home() {
                   className={fieldClass}
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+              <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
                 Total due / paid
                 <input
                   type="number"
@@ -5461,7 +6237,7 @@ export default function Home() {
                   className={fieldClass}
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+              <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
                 Payment method
                 <select
                   value={paymentEditDraft.paymentMethod}
@@ -5485,7 +6261,7 @@ export default function Home() {
                   ))}
                 </select>
               </label>
-              <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+              <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
                 Status
                 <select
                   value={paymentEditDraft.status}
@@ -5508,7 +6284,7 @@ export default function Home() {
                   ))}
                 </select>
               </label>
-              <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700">
+              <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
                 Payment date
                 <input
                   type="date"
@@ -5523,7 +6299,7 @@ export default function Home() {
                   className={fieldClass}
                 />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm font-medium text-slate-700 sm:col-span-2">
+              <label className={`flex flex-col gap-1.5 text-sm font-medium sm:col-span-2 ${labelTextClass}`}>
                 Billing period
                 <input
                   type="text"
@@ -5556,44 +6332,62 @@ export default function Home() {
               >
                 Cancel
               </button>
-              <button
+              <motion.button
                 type="button"
                 disabled={savingPaymentEdit}
-                onClick={() => void savePaymentEdit()}
+                whileTap={{ scale: 0.96 }}
+                transition={APPLE_SNAPPY}
+                onClick={() => {
+                  triggerHaptic("light");
+                  void savePaymentEdit();
+                }}
                 className={`${primaryButtonClass} disabled:cursor-not-allowed disabled:bg-slate-400`}
               >
                 {savingPaymentEdit ? "Saving…" : "Save Changes"}
-              </button>
+              </motion.button>
             </div>
-          </div>
-        </div>
-      ) : null}
+            </div>
+          </AppleModalBackdrop>
+        ) : null}
+      </AnimatePresence>
 
-      {receiptPreview ? (
-        <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/90 p-3 sm:p-5"
-          onClick={() => setReceiptPreview(null)}
-        >
-          <div
-            className="max-h-full max-w-full overflow-auto overscroll-contain"
-            onClick={(event) => event.stopPropagation()}
+      <AnimatePresence>
+        {receiptPreview ? (
+          <motion.div
+            key="receipt-preview-modal"
+            className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/90 p-3 backdrop-blur-sm sm:p-5"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={APPLE_MODAL}
+            onClick={() => setReceiptPreview(null)}
           >
-            <img
-              src={receiptPreview}
-              alt="Receipt"
-              className="mx-auto block h-auto w-auto max-w-[min(100vw-1.5rem,56rem)] origin-center touch-manipulation rounded-lg object-contain"
-            />
-            <p className="mt-3 text-center text-sm text-slate-300">
-              Pinch to zoom · tap outside to close
-            </p>
-          </div>
-        </div>
-      ) : null}
+            <motion.div
+              className="max-h-full max-w-full overflow-auto overscroll-contain"
+              initial={{ opacity: 0, scale: 0.94, y: 16 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={APPLE_MODAL}
+              onClick={(event) => event.stopPropagation()}
+            >
+              <img
+                src={receiptPreview}
+                alt="Receipt"
+                className="mx-auto block h-auto w-auto max-w-[min(100vw-1.5rem,56rem)] origin-center touch-manipulation rounded-lg object-contain"
+              />
+              <p className="mt-3 text-center text-sm text-slate-300">
+                Pinch to zoom · tap outside to close
+              </p>
+            </motion.div>
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
       <AnimatePresence>
         {isMobile && mobileSuccess ? (
           <MobileSuccessOverlay
             key={mobileSuccess}
             message={mobileSuccess}
+            isNightMode={isNightMode}
             onDismiss={() => setMobileSuccess(null)}
           />
         ) : null}
