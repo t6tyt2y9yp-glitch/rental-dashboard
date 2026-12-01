@@ -49,6 +49,14 @@ const APPLE_MODAL = {
   mass: 0.95,
 } as const satisfies Transition;
 
+/** Fast tab panel cross-fade. */
+const TAB_PANEL_TRANSITION = {
+  duration: 0.18,
+  ease: [0.22, 1, 0.36, 1],
+} as const satisfies Transition;
+
+type DashboardTab = "units" | "ledger" | "expenses";
+
 type HapticType =
   | "selection"
   | "light"
@@ -997,8 +1005,14 @@ type ThemePreference = "auto" | "light" | "dark";
 
 function fieldClassFor(night: boolean) {
   return night
-    ? "min-h-12 w-full rounded-lg border border-zinc-700 bg-[#2C2C2E] px-3 py-3 text-base font-normal text-white placeholder-zinc-400 outline-none focus:border-zinc-500"
-    : "min-h-12 w-full rounded-lg border border-slate-300 bg-white px-3 py-3 text-base font-normal text-slate-900 outline-none focus:border-slate-900";
+    ? "min-h-12 w-full rounded-lg border border-white/10 bg-[#2C2C2E] px-3 py-3 text-base font-normal tabular-nums text-white placeholder-zinc-400 outline-none focus:border-zinc-500"
+    : "min-h-12 w-full rounded-lg border border-black/10 bg-white px-3 py-3 text-base font-normal tabular-nums text-slate-900 outline-none focus:border-slate-900";
+}
+
+function compactFieldClassFor(night: boolean) {
+  return night
+    ? "h-9 w-full rounded-lg border border-white/10 bg-[#2C2C2E] px-2.5 text-sm font-normal tabular-nums text-white placeholder-zinc-500 outline-none focus:border-zinc-500"
+    : "h-9 w-full rounded-lg border border-black/10 bg-white px-2.5 text-sm font-normal tabular-nums text-slate-900 placeholder-slate-400 outline-none focus:border-slate-400";
 }
 
 const primaryButtonClass =
@@ -1006,8 +1020,8 @@ const primaryButtonClass =
 
 function secondaryButtonClassFor(night: boolean) {
   return night
-    ? "inline-flex min-h-10 items-center justify-center rounded-lg border border-zinc-700 bg-[#2C2C2E] px-3 py-2 text-sm font-medium text-zinc-100 hover:bg-zinc-800"
-    : "inline-flex min-h-10 items-center justify-center rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50";
+    ? "inline-flex min-h-10 items-center justify-center rounded-lg border border-white/10 bg-[#2C2C2E] px-3 py-2 text-sm font-medium text-zinc-100 hover:bg-zinc-800"
+    : "inline-flex min-h-10 items-center justify-center rounded-lg border border-black/10 bg-white px-3 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50";
 }
 
 function dangerButtonClassFor(night: boolean) {
@@ -1162,8 +1176,8 @@ function statusTone(status: PaymentStatus, night = false) {
 
 function occupancyTone(night: boolean) {
   return night
-    ? "rounded-full bg-zinc-800 px-2.5 py-1 text-xs font-semibold text-zinc-300 ring-1 ring-zinc-700"
-    : "rounded-full bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600";
+    ? "rounded-full border border-white/10 bg-zinc-800 px-2 py-0.5 text-[11px] font-semibold text-zinc-300"
+    : "rounded-full border border-black/10 bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600";
 }
 
 function mapExpense(row: Record<string, unknown>): Expense | null {
@@ -2028,6 +2042,14 @@ export default function Home() {
 
   const isAdmin = isAdminEmail(user?.email);
   const roleLabel = isAdmin ? "Admin" : "Staff";
+  const [activeTab, setActiveTab] = useState<DashboardTab>("units");
+  const scanFileInputRef = useRef<HTMLInputElement | null>(null);
+  // Expenses is available to Admin and Staff in this file — show the tab for both.
+  const dockTabs: { id: DashboardTab; label: string }[] = [
+    { id: "units", label: "Units" },
+    { id: "ledger", label: "Ledger" },
+    { id: "expenses", label: "Expenses" },
+  ];
 
   const hasValidElectricityRate =
     electricityRateInput !== "" &&
@@ -2066,20 +2088,27 @@ export default function Home() {
   }, [themePreference]);
 
   const fieldClass = fieldClassFor(isNightMode);
+  const compactFieldClass = compactFieldClassFor(isNightMode);
   const secondaryButtonClass = secondaryButtonClassFor(isNightMode);
   const dangerButtonClass = dangerButtonClassFor(isNightMode);
   const pageShellClass = isNightMode
     ? `min-h-full bg-black text-zinc-100 ${THEME_TRANSITION}`
     : `min-h-full bg-[#F5F5F7] text-slate-900 ${THEME_TRANSITION}`;
   const cardShellClass = isNightMode
-    ? `bg-[#1C1C1E] shadow-sm ring-1 ring-zinc-800 ${THEME_TRANSITION}`
-    : `bg-white shadow-sm ring-1 ring-slate-200 ${THEME_TRANSITION}`;
+    ? `bg-[#1C1C1E] border border-white/10 ${THEME_TRANSITION}`
+    : `bg-white border border-black/10 ${THEME_TRANSITION}`;
   const nestedBoxClass = isNightMode
-    ? `bg-[#2C2C2E] ring-1 ring-zinc-700 ${THEME_TRANSITION}`
-    : `bg-slate-50 ring-1 ring-slate-200 ${THEME_TRANSITION}`;
+    ? `bg-[#2C2C2E] border border-white/10 ${THEME_TRANSITION}`
+    : `bg-slate-50 border border-black/10 ${THEME_TRANSITION}`;
   const mutedTextClass = isNightMode ? "text-zinc-400" : "text-slate-500";
   const labelTextClass = isNightMode ? "text-zinc-300" : "text-slate-700";
   const headingTextClass = isNightMode ? "text-white" : "text-slate-900";
+  const compactLabelClass = `text-[11px] font-medium uppercase tracking-wider ${
+    isNightMode ? "text-zinc-400" : "text-slate-500"
+  }`;
+  const hairlineBorderClass = isNightMode
+    ? "border-white/10"
+    : "border-black/10";
   const modalPanelClass = isNightMode
     ? `rounded-2xl border border-zinc-700/80 bg-[#1C1C1E]/85 p-5 text-white shadow-xl backdrop-blur-xl ${THEME_TRANSITION}`
     : `rounded-2xl border border-white/40 bg-white/90 p-5 shadow-xl backdrop-blur-xl ${THEME_TRANSITION}`;
@@ -3576,9 +3605,8 @@ export default function Home() {
 
   function renderUnitEditor(
     item: DashboardUnit,
-    options?: { split?: boolean },
+    _options?: { split?: boolean },
   ) {
-    const split = options?.split === true;
     const bill = meterBill(
       item.previousReading,
       item.currentReading,
@@ -3593,20 +3621,50 @@ export default function Home() {
     const moneyMismatch = ocrMoneyMismatch(item);
     const readingMismatch = ocrReadingMismatch(item);
     const billingMismatch = hasBillingPeriodMismatch(item);
-
     const saveStatus = unitSaveStatuses[item.id];
+    const markPaidBlockers = getStaffMarkPaidBlockers(item);
+    const scannedReceipt = hasScannedReceipt(item);
+    const periodMismatch = hasBillingPeriodMismatch(item);
+    const cannotMarkPaid = !canSubmitMarkAsPaid(item);
+    const markPaidHintKey = !hasValidElectricityRate
+      ? "electricity-rate"
+      : !isAdmin && !scannedReceipt
+        ? "receipt-required"
+        : !isAdmin && periodMismatch
+          ? "billing-mismatch-hint"
+          : markPaidBlockers.length > 0
+            ? `blockers:${markPaidBlockers.slice().sort().join(",")}`
+            : null;
+    const markPaidHint = !hasValidElectricityRate
+      ? electricityRateRequiredMessage
+      : !isAdmin && !scannedReceipt
+        ? STAFF_RECEIPT_REQUIRED_HINT
+        : !isAdmin && periodMismatch
+          ? billingPeriodMismatchMessage(item)
+          : markPaidBlockers.length > 0
+            ? staffMarkPaidHint(markPaidBlockers)
+            : null;
+
+    const activeAlertKeys = [
+      billingMismatch ? "billing-mismatch" : null,
+      moneyMismatch ? "money-mismatch" : null,
+      readingMismatch ? "reading-mismatch" : null,
+      markPaidHintKey,
+    ].filter((key): key is string => key != null);
+    syncUnitAlertCache(item.id, activeAlertKeys);
+
+    const readOnlyField =
+      !isAdmin
+        ? isNightMode
+          ? " cursor-not-allowed opacity-70"
+          : " cursor-not-allowed opacity-70"
+        : "";
 
     return (
-      <div
-        className={
-          split
-            ? "grid grid-cols-1 gap-4 sm:grid-cols-2"
-            : "flex flex-col gap-4"
-        }
-      >
+      <div className="flex flex-col gap-2.5">
         {saveStatus ? (
           <p
-            className={`text-xs font-medium ${split ? "sm:col-span-2" : ""} ${
+            className={`text-[11px] font-medium ${
               saveStatus === "saving"
                 ? mutedTextClass
                 : saveStatus === "saved"
@@ -3626,19 +3684,22 @@ export default function Home() {
                 : "Save failed"}
           </p>
         ) : null}
+
         {item.receiptUrl ? (
           <ReceiptThumbnail
             receiptUrl={item.receiptUrl}
             label={item.label}
-            className={split ? "sm:col-span-2" : undefined}
             onOpen={() => setReceiptPreview(item.receiptUrl)}
           />
         ) : null}
+
         {billingMismatch ? (
           <div
             role="alert"
-            className={`rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-900 ${
-              split ? "sm:col-span-2" : ""
+            className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+              isNightMode
+                ? "border-red-800 bg-red-950/50 text-red-200"
+                : "border-rose-300 bg-rose-50 text-rose-900"
             }`}
           >
             {formatUnitAlert(
@@ -3648,415 +3709,366 @@ export default function Home() {
             )}
           </div>
         ) : null}
-        {moneyMismatch || readingMismatch ? (
-          <div
-            className={`space-y-2 ${split ? "sm:col-span-2" : ""}`}
+        {moneyMismatch ? (
+          <p
             role="status"
+            className={`rounded-lg border px-2.5 py-1.5 text-xs ${
+              isNightMode
+                ? "border-amber-800 bg-amber-950/50 text-amber-200"
+                : "border-amber-300 bg-amber-50 text-amber-900"
+            }`}
           >
-            {moneyMismatch ? (
-              <p className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-                {formatUnitAlert(
-                  item.id,
-                  "money-mismatch",
-                  `Amount mismatch: rent paid (${peso(Number(item.rentPaid))}) + electricity paid (${peso(Number(item.electricityPaid))}) does not equal total paid (${peso(Number(item.amountPaid))}). Check the receipt before marking as paid.`,
-                )}
-              </p>
-            ) : null}
-            {readingMismatch ? (
-              <p className="rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-sm text-rose-900">
-                {formatUnitAlert(
-                  item.id,
-                  "reading-mismatch",
-                  `Reading mismatch: current kWh (${Number(item.currentReading).toLocaleString("en-PH")}) is lower than previous kWh (${Number(item.previousReading).toLocaleString("en-PH")}). Verify the handwritten meter reading.`,
-                )}
-              </p>
-            ) : null}
-          </div>
+            {formatUnitAlert(
+              item.id,
+              "money-mismatch",
+              `Amount mismatch: rent paid (${peso(Number(item.rentPaid))}) + electricity paid (${peso(Number(item.electricityPaid))}) does not equal total paid (${peso(Number(item.amountPaid))}). Check the receipt before marking as paid.`,
+            )}
+          </p>
         ) : null}
-        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
-          Previous kWh
-          <input
-            type="number"
-            min="0"
-            step="0.01"
-            inputMode="decimal"
-            value={item.previousReading}
-            readOnly={!isAdmin}
-            disabled={!isAdmin}
-            onChange={(event) => {
-              if (!isAdmin) {
-                return;
-              }
-              editUnitDraftField(item.id, {
-                previousReading: event.target.value,
-              });
-            }}
-            onBlur={() => {
-              if (!isAdmin) {
-                return;
-              }
-              void flushUnitDraftSave(item.id);
-            }}
-            placeholder="Previous kWh"
-            className={`${fieldClass}${
-              isAdmin
-                ? ""
-                : isNightMode
-                  ? " cursor-not-allowed bg-[#2C2C2E] text-zinc-400"
-                  : " cursor-not-allowed bg-slate-50 text-slate-600"
+        {readingMismatch ? (
+          <p
+            role="status"
+            className={`rounded-lg border px-2.5 py-1.5 text-xs ${
+              isNightMode
+                ? "border-red-800 bg-red-950/50 text-red-200"
+                : "border-rose-300 bg-rose-50 text-rose-900"
             }`}
-          />
-        </label>
-        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
-          Current kWh
-          <input
-            type="number"
-            min="0"
-            step="0.01"
-            inputMode="decimal"
-            value={item.currentReading}
-            onChange={(event) =>
-              editUnitDraftField(item.id, {
-                currentReading: event.target.value,
-              })
-            }
-            onBlur={() => {
-              void flushUnitDraftSave(item.id);
-            }}
-            placeholder="Current kWh"
-            className={fieldClass}
-          />
-        </label>
-        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
-          Payment Date
-          <input
-            type="date"
-            value={item.paymentDate}
-            onChange={(event) =>
-              editUnitDraftField(
-                item.id,
-                { paymentDate: event.target.value },
-                { immediate: true },
-              )
-            }
-            onBlur={() => {
-              void flushUnitDraftSave(item.id);
-            }}
-            className={fieldClass}
-          />
-        </label>
-        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
-          Billing Period
-          <input
-            type="text"
-            value={item.billingPeriod}
-            readOnly={!isAdmin}
-            disabled={!isAdmin}
-            onChange={(event) => {
-              changeBillingPeriod(item, event.target.value);
-            }}
-            onBlur={() => {
-              if (!isAdmin) {
-                return;
-              }
-              void flushUnitDraftSave(item.id);
-            }}
-            placeholder={billingPeriodPlaceholder}
-            className={`${fieldClass}${
-              isAdmin
-                ? ""
-                : isNightMode
-                  ? " cursor-not-allowed bg-[#2C2C2E] text-zinc-400"
-                  : " cursor-not-allowed bg-slate-50 text-slate-600"
-            }`}
-          />
-        </label>
-        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
-          Rent Paid
-          <input
-            type="number"
-            min="0"
-            step="0.01"
-            inputMode="decimal"
-            value={item.rentPaid}
-            onChange={(event) =>
-              editUnitDraftField(item.id, {
-                rentPaid: event.target.value,
-              })
-            }
-            onBlur={() => {
-              void flushUnitDraftSave(item.id);
-            }}
-            placeholder="2500"
-            className={fieldClass}
-          />
-        </label>
-        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
-          Electricity Paid
-          <input
-            type="number"
-            min="0"
-            step="0.01"
-            inputMode="decimal"
-            value={item.electricityPaid}
-            onChange={(event) =>
-              editUnitDraftField(item.id, {
-                electricityPaid: event.target.value,
-              })
-            }
-            onBlur={() => {
-              void flushUnitDraftSave(item.id);
-            }}
-            placeholder="126"
-            className={fieldClass}
-          />
-        </label>
-        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
-          Total Paid
-          <input
-            type="number"
-            min="0"
-            step="0.01"
-            inputMode="decimal"
-            value={item.amountPaid}
-            onChange={(event) =>
-              editUnitDraftField(item.id, {
-                amountPaid: event.target.value,
-              })
-            }
-            onBlur={() => {
-              void flushUnitDraftSave(item.id);
-            }}
-            placeholder="2626"
-            className={fieldClass}
-          />
-        </label>
-        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
-          Payment method
-          <select
-            value={item.paymentMethod}
-            onChange={(event) =>
-              void changeMethod(item, event.target.value as PaymentMethod)
-            }
-            className={fieldClass}
           >
-            <option value="" disabled>
-              Choose method
-            </option>
-            {PAYMENT_METHODS.map((method) => (
-              <option key={method} value={method}>
-                {method}
-              </option>
-            ))}
-          </select>
-        </label>
-        <dl
-          className={`grid grid-cols-1 gap-2 rounded-xl p-3 text-sm ${nestedBoxClass} ${
-            split ? "sm:col-span-2 sm:grid-cols-2" : ""
-          }`}
-        >
-          <div className="flex items-center justify-between gap-3">
-            <dt className={mutedTextClass}>Consumed kWh</dt>
-            <dd className={`font-semibold ${headingTextClass}`}>
-              {bill.consumed === null
-                ? "—"
-                : `${bill.roundsToWholePeso ? bill.consumed.toFixed(0) : bill.consumed.toLocaleString("en-PH")} kWh`}
-            </dd>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <dt className={mutedTextClass}>Electricity Charge</dt>
-            <dd className="font-medium">
-              {formatMaybePeso(bill.electricityCharge, bill.roundsToWholePeso)}
-            </dd>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <dt className={mutedTextClass}>Remaining Balance</dt>
-            <dd className="flex items-center gap-2">
-              <span
-                className={`font-semibold ${
-                  item.balance > 0 ? "text-amber-700" : "text-slate-400"
-                }`}
-              >
-                {peso(item.balance)}
-              </span>
-              {isAdmin && item.balance > 0 ? (
-                <button
-                  type="button"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    void clearBalance(item);
-                  }}
-                  className="rounded-md px-2 py-1 text-xs font-medium text-rose-700 ring-1 ring-rose-200 hover:bg-rose-50"
-                >
-                  Clear Balance
-                </button>
-              ) : null}
-            </dd>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <dt className={mutedTextClass}>Total Due</dt>
-            <dd className={`font-semibold ${headingTextClass}`}>
-              {formatMaybePeso(totalDueDisplay, bill.roundsToWholePeso)}
-            </dd>
-          </div>
-        </dl>
-        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
-          Payment status
-          {isAdmin ? (
-            <select
-              value={item.paymentStatus}
+            {formatUnitAlert(
+              item.id,
+              "reading-mismatch",
+              `Reading mismatch: current kWh (${Number(item.currentReading).toLocaleString("en-PH")}) is lower than previous kWh (${Number(item.previousReading).toLocaleString("en-PH")}). Verify the handwritten meter reading.`,
+            )}
+          </p>
+        ) : null}
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
+            Previous kWh
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              inputMode="decimal"
+              value={item.previousReading}
+              readOnly={!isAdmin}
+              disabled={!isAdmin}
               onChange={(event) => {
-                const next = event.target.value as PaymentStatus;
-                if (next === "Paid") {
-                  requestMarkAsPaid(item);
+                if (!isAdmin) {
                   return;
                 }
-                void changePaymentStatus(item, next);
+                editUnitDraftField(item.id, {
+                  previousReading: event.target.value,
+                });
               }}
-              className={`${fieldClass} py-2 text-sm ${statusTone(item.paymentStatus, isNightMode)}`}
-            >
-              {PAYMENT_STATUSES.map((status) => (
-                <option
-                  key={status}
-                  value={status}
-                  disabled={
-                    status === "Paid" && !canSubmitMarkAsPaid(item)
-                  }
-                >
-                  {status}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <span
-              className={`inline-flex min-h-12 items-center rounded-lg px-3 py-3 text-sm font-semibold ring-1 ${statusTone(item.paymentStatus, isNightMode)}`}
-            >
-              {item.paymentStatus}
-            </span>
-          )}
-        </label>
-        <label className={`flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}>
-          Unit status
-          {isAdmin ? (
-            <select
-              value={item.status}
-              onChange={(event) =>
-                void changeStatus(item, event.target.value as UnitStatus)
-              }
-              className={fieldClass}
-            >
-              {UNIT_STATUSES.map((status) => (
-                <option key={status} value={status}>
-                  {status}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <input
-              type="text"
-              value={item.status}
-              readOnly
-              disabled
-              className={`${fieldClass} cursor-not-allowed ${
-                isNightMode
-                  ? "bg-[#2C2C2E] text-zinc-400"
-                  : "bg-slate-50 text-slate-600"
-              }`}
+              onBlur={() => {
+                if (!isAdmin) {
+                  return;
+                }
+                void flushUnitDraftSave(item.id);
+              }}
+              placeholder="0"
+              className={`${compactFieldClass}${readOnlyField}`}
             />
-          )}
-        </label>
-        {(() => {
-          const markPaidBlockers = getStaffMarkPaidBlockers(item);
-          const scannedReceipt = hasScannedReceipt(item);
-          const periodMismatch = hasBillingPeriodMismatch(item);
-          const cannotMarkPaid = !canSubmitMarkAsPaid(item);
-          const markPaidHintKey = !hasValidElectricityRate
-            ? "electricity-rate"
-            : !isAdmin && !scannedReceipt
-              ? "receipt-required"
-              : !isAdmin && periodMismatch
-                ? "billing-mismatch-hint"
-                : markPaidBlockers.length > 0
-                  ? `blockers:${markPaidBlockers.slice().sort().join(",")}`
-                  : null;
-          const markPaidHint = !hasValidElectricityRate
-            ? electricityRateRequiredMessage
-            : !isAdmin && !scannedReceipt
-              ? STAFF_RECEIPT_REQUIRED_HINT
-              : !isAdmin && periodMismatch
-                ? billingPeriodMismatchMessage(item)
-                : markPaidBlockers.length > 0
-                  ? staffMarkPaidHint(markPaidBlockers)
-                  : null;
+          </label>
+          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
+            Current kWh
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              inputMode="decimal"
+              value={item.currentReading}
+              onChange={(event) =>
+                editUnitDraftField(item.id, {
+                  currentReading: event.target.value,
+                })
+              }
+              onBlur={() => {
+                void flushUnitDraftSave(item.id);
+              }}
+              placeholder="0"
+              className={compactFieldClass}
+            />
+          </label>
 
-          const activeAlertKeys = [
-            billingMismatch ? "billing-mismatch" : null,
-            moneyMismatch ? "money-mismatch" : null,
-            readingMismatch ? "reading-mismatch" : null,
-            markPaidHintKey,
-          ].filter((key): key is string => key != null);
-          syncUnitAlertCache(item.id, activeAlertKeys);
+          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
+            Rent Paid
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              inputMode="decimal"
+              value={item.rentPaid}
+              onChange={(event) =>
+                editUnitDraftField(item.id, {
+                  rentPaid: event.target.value,
+                })
+              }
+              onBlur={() => {
+                void flushUnitDraftSave(item.id);
+              }}
+              placeholder="2500"
+              className={compactFieldClass}
+            />
+          </label>
+          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
+            Electricity Paid
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              inputMode="decimal"
+              value={item.electricityPaid}
+              onChange={(event) =>
+                editUnitDraftField(item.id, {
+                  electricityPaid: event.target.value,
+                })
+              }
+              onBlur={() => {
+                void flushUnitDraftSave(item.id);
+              }}
+              placeholder="126"
+              className={compactFieldClass}
+            />
+          </label>
 
-          return (
-            <>
-              <div
-                className={`flex flex-col gap-2 sm:flex-row ${
-                  split ? "sm:col-span-2" : ""
-                }`}
-              >
-                <span
-                  className="inline-flex w-full sm:w-auto"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    triggerHaptic("light");
-                    unlockAudio(audioCtxRef);
-                    if (cannotMarkPaid && item.paymentStatus !== "Paid") {
-                      announceWarning();
+          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
+            Payment Date
+            <input
+              type="date"
+              value={item.paymentDate}
+              onChange={(event) =>
+                editUnitDraftField(
+                  item.id,
+                  { paymentDate: event.target.value },
+                  { immediate: true },
+                )
+              }
+              onBlur={() => {
+                void flushUnitDraftSave(item.id);
+              }}
+              className={compactFieldClass}
+            />
+          </label>
+          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
+            Payment Method
+            <select
+              value={item.paymentMethod}
+              onChange={(event) =>
+                void changeMethod(item, event.target.value as PaymentMethod)
+              }
+              className={compactFieldClass}
+            >
+              <option value="" disabled>
+                Choose
+              </option>
+              {PAYMENT_METHODS.map((method) => (
+                <option key={method} value={method}>
+                  {method}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
+            Total Paid
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              inputMode="decimal"
+              value={item.amountPaid}
+              onChange={(event) =>
+                editUnitDraftField(item.id, {
+                  amountPaid: event.target.value,
+                })
+              }
+              onBlur={() => {
+                void flushUnitDraftSave(item.id);
+              }}
+              placeholder="2626"
+              className={compactFieldClass}
+            />
+          </label>
+          <div className="grid grid-cols-1 gap-2.5">
+            <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
+              Unit Status
+              {isAdmin ? (
+                <select
+                  value={item.status}
+                  onChange={(event) =>
+                    void changeStatus(item, event.target.value as UnitStatus)
+                  }
+                  className={compactFieldClass}
+                >
+                  {UNIT_STATUSES.map((status) => (
+                    <option key={status} value={status}>
+                      {status}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={item.status}
+                  readOnly
+                  disabled
+                  className={`${compactFieldClass} cursor-not-allowed opacity-70`}
+                />
+              )}
+            </label>
+            {isAdmin ? (
+              <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
+                Payment Status
+                <select
+                  value={item.paymentStatus}
+                  onChange={(event) => {
+                    const next = event.target.value as PaymentStatus;
+                    if (next === "Paid") {
+                      requestMarkAsPaid(item);
                       return;
                     }
-                    requestMarkAsPaid(item);
+                    void changePaymentStatus(item, next);
                   }}
+                  className={`${compactFieldClass} ${statusTone(item.paymentStatus, isNightMode)}`}
                 >
-                  <motion.button
+                  {PAYMENT_STATUSES.map((status) => (
+                    <option
+                      key={status}
+                      value={status}
+                      disabled={
+                        status === "Paid" && !canSubmitMarkAsPaid(item)
+                      }
+                    >
+                      {status}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+          </div>
+
+          <label className={`col-span-2 flex flex-col gap-1 ${compactLabelClass}`}>
+            Billing Period
+            <input
+              type="text"
+              value={item.billingPeriod}
+              readOnly={!isAdmin}
+              disabled={!isAdmin}
+              onChange={(event) => {
+                changeBillingPeriod(item, event.target.value);
+              }}
+              onBlur={() => {
+                if (!isAdmin) {
+                  return;
+                }
+                void flushUnitDraftSave(item.id);
+              }}
+              placeholder={billingPeriodPlaceholder}
+              className={`${compactFieldClass}${readOnlyField}`}
+            />
+          </label>
+        </div>
+
+        <div
+          className={`grid grid-cols-3 gap-1 rounded-xl py-2 text-center ${nestedBoxClass}`}
+        >
+          <div>
+            <p className={compactLabelClass}>Used kWh</p>
+            <p className={`mt-0.5 text-sm font-semibold tabular-nums ${headingTextClass}`}>
+              {bill.consumed === null
+                ? "—"
+                : bill.roundsToWholePeso
+                  ? bill.consumed.toFixed(0)
+                  : bill.consumed.toLocaleString("en-PH")}
+            </p>
+          </div>
+          <div>
+            <p className={compactLabelClass}>Electricity</p>
+            <p className={`mt-0.5 text-sm font-semibold tabular-nums ${headingTextClass}`}>
+              {formatMaybePeso(bill.electricityCharge, bill.roundsToWholePeso)}
+            </p>
+          </div>
+          <div>
+            <p className={compactLabelClass}>Total Due</p>
+            <p className={`mt-0.5 text-sm font-bold tabular-nums ${headingTextClass}`}>
+              {formatMaybePeso(totalDueDisplay, bill.roundsToWholePeso)}
+            </p>
+            {item.balance > 0 ? (
+              <p className="mt-0.5 text-[10px] tabular-nums text-amber-600">
+                +{peso(item.balance)} bal
+                {isAdmin ? (
+                  <button
                     type="button"
-                    disabled={cannotMarkPaid}
-                    tabIndex={cannotMarkPaid ? -1 : undefined}
-                    whileTap={cannotMarkPaid ? undefined : { scale: 0.96 }}
-                    transition={APPLE_SNAPPY}
-                    className={`${primaryButtonClass} pointer-events-none disabled:cursor-not-allowed disabled:bg-slate-400`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void clearBalance(item);
+                    }}
+                    className="ml-1 underline"
                   >
-                    Mark as Paid
-                  </motion.button>
-                </span>
-                <motion.button
-                  type="button"
-                  whileTap={{ scale: 0.96 }}
-                  transition={APPLE_SNAPPY}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    triggerHaptic("light");
-                    void openPaymentHistory(item);
-                  }}
-                  className={primaryButtonClass}
-                >
-                  View History
-                </motion.button>
-              </div>
-              {markPaidHint && markPaidHintKey ? (
-                <p
-                  className={`text-sm text-amber-700 ${
-                    split ? "sm:col-span-2" : ""
-                  }`}
-                >
-                  {formatUnitAlert(item.id, markPaidHintKey, markPaidHint)}
-                </p>
-              ) : null}
-            </>
-          );
-        })()}
+                    Clear
+                  </button>
+                ) : null}
+              </p>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.96 }}
+            transition={APPLE_SNAPPY}
+            onClick={(event) => {
+              event.stopPropagation();
+              triggerHaptic("light");
+              void openPaymentHistory(item);
+            }}
+            className={`${secondaryButtonClass} h-10 w-1/3 shrink-0`}
+          >
+            History
+          </motion.button>
+          <span
+            className="inline-flex min-w-0 flex-1"
+            onClick={(event) => {
+              event.stopPropagation();
+              triggerHaptic("light");
+              unlockAudio(audioCtxRef);
+              if (cannotMarkPaid && item.paymentStatus !== "Paid") {
+                announceWarning();
+                return;
+              }
+              requestMarkAsPaid(item);
+            }}
+          >
+            <motion.button
+              type="button"
+              disabled={cannotMarkPaid}
+              tabIndex={cannotMarkPaid ? -1 : undefined}
+              whileTap={cannotMarkPaid ? undefined : { scale: 0.96 }}
+              transition={APPLE_SNAPPY}
+              className="pointer-events-none inline-flex h-10 w-full items-center justify-center rounded-lg bg-slate-900 px-3 text-sm font-medium text-white hover:bg-slate-700 disabled:cursor-not-allowed disabled:bg-slate-400"
+            >
+              Mark as Paid
+            </motion.button>
+          </span>
+        </div>
+
+        {markPaidHint && markPaidHintKey ? (
+          <p
+            className={`text-xs ${
+              isNightMode ? "text-amber-300" : "text-amber-700"
+            }`}
+          >
+            {formatUnitAlert(item.id, markPaidHintKey, markPaidHint)}
+          </p>
+        ) : null}
         {item.message ? (
           <p
-            className={`text-sm text-rose-700 ${split ? "sm:col-span-2" : ""}`}
+            className={`text-xs ${
+              isNightMode ? "text-red-300" : "text-rose-700"
+            }`}
           >
             {formatAlert(item.message)}
           </p>
@@ -4970,34 +4982,38 @@ export default function Home() {
 
   return (
     <div className={pageShellClass}>
-      <main className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-6 sm:gap-8 sm:px-6 sm:py-8 lg:px-8">
-        <header
-          className={`flex flex-col gap-4 rounded-2xl p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5 ${cardShellClass}`}
-        >
+      <header
+        className={`sticky top-0 z-40 border-b backdrop-blur-xl ${hairlineBorderClass} ${
+          isNightMode ? "bg-black/80" : "bg-[#F5F5F7]/80"
+        } ${THEME_TRANSITION}`}
+      >
+        <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-3 px-4 py-2.5 sm:px-6 lg:px-8">
           <div className="min-w-0">
-            <p
-              className={`text-sm font-medium tracking-wide ${mutedTextClass}`}
-            >
-              Rental ledger
-            </p>
-            <p
-              className={`mt-1 truncate text-sm font-medium ${headingTextClass}`}
-            >
-              {user.email}
-            </p>
+            <div className="flex items-center gap-2">
+              <h1
+                className={`truncate text-base font-semibold tracking-tight sm:text-lg ${headingTextClass}`}
+              >
+                Rental Ledger
+              </h1>
+              <span
+                className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                  isAdmin
+                    ? "bg-slate-900 text-white"
+                    : isNightMode
+                      ? "bg-zinc-800 text-zinc-200"
+                      : "bg-slate-200 text-slate-700"
+                }`}
+              >
+                {roleLabel}
+              </span>
+            </div>
+            {user.email ? (
+              <p className={`truncate text-[11px] ${mutedTextClass}`}>
+                {user.email}
+              </p>
+            ) : null}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${
-                isAdmin
-                  ? "bg-slate-900 text-white ring-slate-900"
-                  : isNightMode
-                    ? "bg-zinc-800 text-zinc-200 ring-zinc-700"
-                    : "bg-slate-100 text-slate-700 ring-slate-200"
-              }`}
-            >
-              {roleLabel}
-            </span>
+          <div className="flex shrink-0 items-center gap-1.5">
             <motion.button
               type="button"
               whileTap={{ scale: 0.96 }}
@@ -5005,10 +5021,10 @@ export default function Home() {
               onClick={cycleThemePreference}
               aria-label={`Theme: ${themePreference}. Click to cycle Auto, Light, Dark.`}
               title={`Theme: ${themePreference}`}
-              className={`inline-flex h-9 w-9 items-center justify-center rounded-full ring-1 ${
+              className={`inline-flex h-8 w-8 items-center justify-center rounded-full border ${hairlineBorderClass} ${
                 isNightMode
-                  ? "bg-[#2C2C2E] text-zinc-100 ring-zinc-700"
-                  : "bg-slate-100 text-slate-700 ring-slate-200"
+                  ? "bg-[#2C2C2E] text-zinc-100"
+                  : "bg-white text-slate-700"
               }`}
             >
               {themePreference === "dark" ||
@@ -5016,7 +5032,7 @@ export default function Home() {
                 <svg
                   viewBox="0 0 20 20"
                   fill="currentColor"
-                  className="h-4 w-4"
+                  className="h-3.5 w-3.5"
                   aria-hidden="true"
                 >
                   <path d="M17.293 13.293A8 8 0 0 1 6.707 2.707a8.001 8.001 0 1 0 10.586 10.586Z" />
@@ -5025,24 +5041,63 @@ export default function Home() {
                 <svg
                   viewBox="0 0 20 20"
                   fill="currentColor"
-                  className="h-4 w-4"
+                  className="h-3.5 w-3.5"
                   aria-hidden="true"
                 >
                   <path d="M10 2a1 1 0 0 1 1 1v1a1 1 0 1 1-2 0V3a1 1 0 0 1 1-1Zm0 12a1 1 0 0 1 1 1v1a1 1 0 1 1-2 0v-1a1 1 0 0 1 1-1Zm8-4a1 1 0 0 1-1 1h-1a1 1 0 1 1 0-2h1a1 1 0 0 1 1 1ZM4 10a1 1 0 0 1-1 1H2a1 1 0 1 1 0-2h1a1 1 0 0 1 1 1Zm11.657 5.657a1 1 0 0 1-1.414 0l-.707-.707a1 1 0 0 1 1.414-1.414l.707.707a1 1 0 0 1 0 1.414Zm-9.9-9.9a1 1 0 0 1-1.414 0l-.707-.707A1 1 0 0 1 4.05 2.636l.707.707a1 1 0 0 1 0 1.414Zm9.9-1.414a1 1 0 0 1 0 1.414l-.707.707A1 1 0 1 1 13.536 4.05l.707-.707a1 1 0 0 1 1.414 0Zm-9.9 9.9a1 1 0 0 1 0 1.414l-.707.707A1 1 0 1 1 2.636 15.95l.707-.707a1 1 0 0 1 1.414 0ZM10 6a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z" />
                 </svg>
               )}
             </motion.button>
-            <button
+            <motion.button
               type="button"
+              whileTap={{ scale: 0.96 }}
+              transition={APPLE_SNAPPY}
               onClick={() => void signOut()}
               disabled={signingOut}
-              className={`${primaryButtonClass} disabled:cursor-not-allowed disabled:bg-slate-400`}
+              className={`inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium disabled:opacity-50 ${hairlineBorderClass} ${
+                isNightMode
+                  ? "bg-[#2C2C2E] text-zinc-100"
+                  : "bg-white text-slate-700"
+              }`}
             >
-              {signingOut ? "Signing out…" : "Sign Out"}
-            </button>
+              <svg
+                viewBox="0 0 20 20"
+                fill="currentColor"
+                className="h-3.5 w-3.5"
+                aria-hidden="true"
+              >
+                <path
+                  fillRule="evenodd"
+                  d="M3 4.75A1.75 1.75 0 0 1 4.75 3h5.5a.75.75 0 0 1 0 1.5h-5.5a.25.25 0 0 0-.25.25v10.5c0 .138.112.25.25.25h5.5a.75.75 0 0 1 0 1.5h-5.5A1.75 1.75 0 0 1 3 15.25V4.75Zm10.28 1.97a.75.75 0 0 1 1.06 0l2.75 2.75a.75.75 0 0 1 0 1.06l-2.75 2.75a.75.75 0 1 1-1.06-1.06l1.47-1.47H8.75a.75.75 0 0 1 0-1.5h6.001l-1.47-1.47a.75.75 0 0 1 0-1.06Z"
+                  clipRule="evenodd"
+                />
+              </svg>
+              {signingOut ? "…" : "Sign Out"}
+            </motion.button>
           </div>
-        </header>
+        </div>
+      </header>
 
+      <main className="mx-auto flex w-full max-w-6xl flex-col gap-3 px-4 py-3 pb-28 sm:px-6 sm:py-4 lg:px-8">
+        <input
+          ref={scanFileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          disabled={scanningReceipt}
+          className="sr-only"
+          aria-hidden="true"
+          tabIndex={-1}
+          onChange={(event) => {
+            const selected = event.target.files
+              ? Array.from(event.target.files)
+              : [];
+            event.target.value = "";
+            if (selected.length > 0) {
+              void scanGlobalReceiptBatch(selected);
+            }
+          }}
+        />
         {electricityRateNotice ? (
           <div
             role="status"
@@ -5095,19 +5150,147 @@ export default function Home() {
           </div>
         ) : null}
 
+        <AnimatePresence mode="wait" initial={false}>
+          {activeTab === "units" ? (
+            <motion.div
+              key="tab-units"
+              initial={
+                reduceMotion
+                  ? false
+                  : { opacity: 0, y: 6, scale: 0.99 }
+              }
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={
+                reduceMotion
+                  ? undefined
+                  : { opacity: 0, y: -4, scale: 0.99 }
+              }
+              transition={TAB_PANEL_TRANSITION}
+              className="flex flex-col gap-3"
+            >
         <section
           aria-label="Global controls"
-          className={`flex flex-col gap-3 rounded-2xl p-4 sm:flex-row sm:items-center sm:justify-between ${cardShellClass}`}
+          className={`flex flex-col gap-2.5 rounded-2xl p-3 ${cardShellClass}`}
         >
+          {isAdmin ? (
+            <div
+              aria-label="Billing period"
+              className={`inline-flex h-9 w-full items-center justify-between gap-1 rounded-lg border px-0.5 ${hairlineBorderClass} ${
+                isNightMode ? "bg-[#2C2C2E]" : "bg-white"
+              }`}
+            >
+              <motion.button
+                type="button"
+                aria-label="Previous billing period"
+                disabled={
+                  startingNewMonth ||
+                  confirmingPeriodChange ||
+                  pendingPeriodChange !== null
+                }
+                whileTap={{ scale: 0.96 }}
+                transition={APPLE_SNAPPY}
+                onClick={() => requestBillingPeriodStep("prev")}
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-md disabled:cursor-not-allowed disabled:opacity-50 ${
+                  isNightMode
+                    ? "text-zinc-100 hover:bg-zinc-800"
+                    : "text-slate-800 hover:bg-slate-100"
+                }`}
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 20 20"
+                  className="h-3.5 w-3.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                >
+                  <path
+                    d="M12.5 5 7.5 10l5 5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </motion.button>
+              <span
+                className={`relative min-w-0 flex-1 overflow-hidden px-2 text-center text-sm font-semibold tabular-nums ${headingTextClass}`}
+              >
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.span
+                    key={activeBillingPeriod}
+                    initial={{
+                      opacity: 0,
+                      x: billingPeriodSlideDir * 18,
+                    }}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={{
+                      opacity: 0,
+                      x: billingPeriodSlideDir * -18,
+                    }}
+                    transition={APPLE_SNAPPY}
+                    className="block truncate"
+                  >
+                    {activeBillingPeriod}
+                  </motion.span>
+                </AnimatePresence>
+              </span>
+              <motion.button
+                type="button"
+                aria-label="Next billing period"
+                disabled={
+                  startingNewMonth ||
+                  confirmingPeriodChange ||
+                  pendingPeriodChange !== null
+                }
+                whileTap={{ scale: 0.96 }}
+                transition={APPLE_SNAPPY}
+                onClick={() => requestBillingPeriodStep("next")}
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-md disabled:cursor-not-allowed disabled:opacity-50 ${
+                  isNightMode
+                    ? "text-zinc-100 hover:bg-zinc-800"
+                    : "text-slate-800 hover:bg-slate-100"
+                }`}
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 20 20"
+                  className="h-3.5 w-3.5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                >
+                  <path
+                    d="M7.5 5 12.5 10l-5 5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </motion.button>
+            </div>
+          ) : (
+            <div
+              className={`flex h-9 items-center justify-center rounded-lg border px-3 text-sm font-semibold tabular-nums ${hairlineBorderClass} ${
+                isNightMode
+                  ? "bg-[#2C2C2E] text-zinc-100"
+                  : "bg-white text-slate-800"
+              }`}
+            >
+              {activeBillingPeriod}
+            </div>
+          )}
+
           <label
-            className={`flex w-full flex-col gap-1.5 text-sm font-medium sm:flex-1 ${labelTextClass}`}
+            className={`inline-flex h-10 w-full max-w-[11rem] items-center gap-1 rounded-lg border px-2 text-sm ${hairlineBorderClass} ${
+              isNightMode ? "bg-[#2C2C2E]" : "bg-white"
+            }`}
+            title="Electricity Rate (₱ / kWh)"
           >
-            Electricity Rate (₱ / kWh)
+            <span className={`text-xs ${mutedTextClass}`}>₱</span>
             <input
               type="number"
               min="0"
               step="0.01"
               inputMode="decimal"
+              aria-label="Electricity Rate per kWh"
               value={electricityRateInput}
               onChange={(event) => {
                 schedulePersistElectricityRate(event.target.value);
@@ -5115,172 +5298,47 @@ export default function Home() {
               onBlur={(event) => {
                 flushPersistElectricityRate(event.target.value);
               }}
-              placeholder="0.00"
-              className={`${fieldClass} sm:max-w-xs`}
-            />
-          </label>
-          <div className="flex flex-col gap-2 sm:flex-1 sm:flex-row sm:items-center sm:justify-center">
-            <motion.label
-              whileTap={scanningReceipt ? undefined : { scale: 0.96 }}
-              transition={APPLE_SNAPPY}
-              className={`${primaryButtonClass} cursor-pointer ${
-                scanningReceipt ? "pointer-events-none opacity-60" : ""
+              placeholder="0"
+              className={`h-full min-w-0 flex-1 bg-transparent text-sm tabular-nums outline-none ${
+                isNightMode
+                  ? "text-white placeholder-zinc-500"
+                  : "text-slate-900"
               }`}
-            >
-              {scanningReceipt
-                ? batchProgress
-                  ? `Scanning ${batchProgress.current}/${batchProgress.total}…`
-                  : "Scanning…"
-                : "Scan Global Receipt"}
-              <input
-                type="file"
-                accept="image/*"
-                multiple
-                disabled={scanningReceipt}
-                className="sr-only"
-                onClick={() => {
-                  triggerHaptic("light");
-                  unlockAudio(audioCtxRef);
-                }}
-                onChange={(event) => {
-                  triggerHaptic("light");
-                  unlockAudio(audioCtxRef);
-                  const selected = event.target.files
-                    ? Array.from(event.target.files)
-                    : [];
-                  event.target.value = "";
-                  if (selected.length > 0) {
-                    void scanGlobalReceiptBatch(selected);
-                  }
-                }}
-              />
-            </motion.label>
-            {isAdmin ? (
-              <div
-                aria-label="Billing period"
-                className={`inline-flex min-h-12 w-full items-center justify-between gap-1 rounded-lg border px-1 py-1 sm:w-auto ${
-                  isNightMode
-                    ? "border-zinc-700 bg-[#2C2C2E]"
-                    : "border-slate-300 bg-white"
-                } ${THEME_TRANSITION}`}
-              >
-                <motion.button
-                  type="button"
-                  aria-label="Previous billing period"
-                  disabled={
-                    startingNewMonth ||
-                    confirmingPeriodChange ||
-                    pendingPeriodChange !== null
-                  }
-                  whileTap={{ scale: 0.96 }}
-                  transition={APPLE_SNAPPY}
-                  onClick={() => requestBillingPeriodStep("prev")}
-                  className={`inline-flex h-10 w-10 items-center justify-center rounded-md disabled:cursor-not-allowed disabled:opacity-50 ${
-                    isNightMode
-                      ? "text-zinc-100 hover:bg-zinc-800"
-                      : "text-slate-800 hover:bg-slate-100"
-                  }`}
-                >
-                  <svg
-                    aria-hidden="true"
-                    viewBox="0 0 20 20"
-                    className="h-4 w-4"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                  >
-                    <path
-                      d="M12.5 5 7.5 10l5 5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </motion.button>
-                <span
-                  className={`relative min-w-0 flex-1 overflow-hidden px-2 text-center text-sm font-semibold ${headingTextClass}`}
-                >
-                  <AnimatePresence mode="wait" initial={false}>
-                    <motion.span
-                      key={activeBillingPeriod}
-                      initial={{
-                        opacity: 0,
-                        x: billingPeriodSlideDir * 18,
-                      }}
-                      animate={{ opacity: 1, x: 0 }}
-                      exit={{
-                        opacity: 0,
-                        x: billingPeriodSlideDir * -18,
-                      }}
-                      transition={APPLE_SNAPPY}
-                      className="block truncate"
-                    >
-                      {activeBillingPeriod}
-                    </motion.span>
-                  </AnimatePresence>
-                </span>
-                <motion.button
-                  type="button"
-                  aria-label="Next billing period"
-                  disabled={
-                    startingNewMonth ||
-                    confirmingPeriodChange ||
-                    pendingPeriodChange !== null
-                  }
-                  whileTap={{ scale: 0.96 }}
-                  transition={APPLE_SNAPPY}
-                  onClick={() => requestBillingPeriodStep("next")}
-                  className={`inline-flex h-10 w-10 items-center justify-center rounded-md disabled:cursor-not-allowed disabled:opacity-50 ${
-                    isNightMode
-                      ? "text-zinc-100 hover:bg-zinc-800"
-                      : "text-slate-800 hover:bg-slate-100"
-                  }`}
-                >
-                  <svg
-                    aria-hidden="true"
-                    viewBox="0 0 20 20"
-                    className="h-4 w-4"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                  >
-                    <path
-                      d="M7.5 5 12.5 10l-5 5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </motion.button>
-              </div>
-            ) : (
-              <span className="inline-flex min-h-12 w-full items-center justify-center rounded-full bg-slate-100 px-4 py-2 text-center text-sm font-semibold text-slate-800 ring-1 ring-slate-200 sm:w-auto">
-                {activeBillingPeriod}
-              </span>
-            )}
-          </div>
-          <div className="hidden sm:block sm:flex-1" aria-hidden="true" />
+            />
+            <span className={`shrink-0 text-[10px] ${mutedTextClass}`}>
+              /kWh
+            </span>
+          </label>
         </section>
 
-        <header className="flex flex-col gap-4">
-          <h1
-            className={`text-3xl font-semibold tracking-tight sm:text-4xl ${headingTextClass}`}
+        <header className="flex flex-col gap-2.5">
+          <h2
+            className={`text-lg font-semibold tracking-tight ${headingTextClass}`}
           >
             Units
-          </h1>
+          </h2>
           {batchProgress ? (
-            <div className="rounded-xl border border-slate-200 bg-white px-4 py-3">
+            <div
+              className={`rounded-xl border px-3 py-2.5 ${hairlineBorderClass} ${
+                isNightMode ? "bg-[#1C1C1E]" : "bg-white"
+              }`}
+            >
               <div className="flex items-center justify-between gap-3 text-sm">
-                <p className="font-medium text-slate-800">
-                  Scanning receipt {batchProgress.current} of{" "}
-                  {batchProgress.total}…
+                <p className={`font-medium ${headingTextClass}`}>
+                  Scanning {batchProgress.current}/{batchProgress.total}…
                 </p>
-                <p className="text-slate-500">
+                <p className={`tabular-nums ${mutedTextClass}`}>
                   {Math.round(
                     (batchProgress.current / batchProgress.total) * 100,
                   )}
                   %
                 </p>
               </div>
-              <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100">
+              <div
+                className={`mt-2 h-1.5 overflow-hidden rounded-full ${
+                  isNightMode ? "bg-zinc-800" : "bg-slate-100"
+                }`}
+              >
                 <div
                   className="h-full rounded-full bg-slate-900 transition-all duration-300"
                   style={{
@@ -5436,80 +5494,69 @@ export default function Home() {
               ) : null}
             </div>
           ) : null}
-          <p className="max-w-2xl text-sm leading-6 text-slate-600 sm:text-base">
-            Filter by monthly rent, update occupancy, and batch-scan handwritten
-            receipts for occupied units.
-          </p>
         </header>
 
         {loadError ? (
           <p className={errorBannerClass}>{formatAlert(loadError)}</p>
         ) : null}
 
-        <div className="overflow-x-auto pb-1">
-          <LayoutGroup id="rent-tiers">
-            <div
-              role="tablist"
-              aria-label="Rent tiers"
-              className={`flex w-max min-w-full gap-2 rounded-2xl p-2 md:grid md:w-full md:grid-cols-3 ${cardShellClass}`}
-            >
-              {RENT_TIERS.map((tier) => {
-                const count = units.filter(
-                  (item) => item.baseRent === tier,
-                ).length;
-                const selected = activeTier === tier;
-                return (
-                  <motion.button
-                    key={tier}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    whileTap={{ scale: 0.96 }}
-                    transition={APPLE_SNAPPY}
-                    onClick={() => {
-                      triggerHaptic("selection");
-                      setActiveTier(tier);
-                    }}
-                    className="relative min-h-12 min-w-[11.5rem] shrink-0 flex-1 overflow-hidden rounded-xl px-4 py-3 text-left md:min-w-0"
+        <LayoutGroup id="rent-tiers">
+          <div
+            role="tablist"
+            aria-label="Rent tiers"
+            className={`grid w-full grid-cols-3 gap-1 rounded-xl p-1 ${cardShellClass}`}
+          >
+            {RENT_TIERS.map((tier) => {
+              const count = units.filter(
+                (item) => item.baseRent === tier,
+              ).length;
+              const selected = activeTier === tier;
+              return (
+                <motion.button
+                  key={tier}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  whileTap={{ scale: 0.96 }}
+                  transition={APPLE_SNAPPY}
+                  onClick={() => {
+                    triggerHaptic("selection");
+                    setActiveTier(tier);
+                  }}
+                  className="relative overflow-hidden rounded-lg px-2 py-2 text-center"
+                >
+                  {selected ? (
+                    <motion.span
+                      layoutId="activeRentTierPill"
+                      className="absolute inset-0 rounded-lg bg-slate-900"
+                      transition={APPLE_SNAPPY}
+                    />
+                  ) : null}
+                  <span
+                    className={`relative z-10 block text-sm font-bold tabular-nums ${
+                      selected
+                        ? "text-white"
+                        : isNightMode
+                          ? "text-zinc-100"
+                          : "text-slate-800"
+                    }`}
                   >
-                    {selected ? (
-                      <motion.span
-                        layoutId="activeRentTierPill"
-                        className="absolute inset-0 rounded-xl bg-slate-900"
-                        transition={APPLE_SNAPPY}
-                      />
-                    ) : null}
-                    <span
-                      className={`relative z-10 block text-sm font-medium opacity-80 ${
-                        selected
-                          ? "text-white"
-                          : isNightMode
-                            ? "text-zinc-300"
-                            : "text-slate-700"
-                      }`}
-                    >
-                      Base rent
-                    </span>
-                    <span
-                      className={`relative z-10 mt-1 flex items-baseline justify-between gap-3 ${
-                        selected
-                          ? "text-white"
-                          : isNightMode
-                            ? "text-zinc-100"
-                            : "text-slate-700"
-                      }`}
-                    >
-                      <span className="text-lg font-semibold">
-                        {peso(tier)}
-                      </span>
-                      <span className="text-xs">{count} units</span>
-                    </span>
-                  </motion.button>
-                );
-              })}
-            </div>
-          </LayoutGroup>
-        </div>
+                    {peso(tier)}
+                  </span>
+                  <span
+                    className={`relative z-10 mt-0.5 block text-[11px] tabular-nums ${
+                      selected
+                        ? "text-white/70"
+                        : mutedTextClass
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </motion.button>
+              );
+            })}
+          </div>
+        </LayoutGroup>
 
         {loading ? (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-[minmax(0,0.35fr)_minmax(0,0.65fr)]">
@@ -5538,7 +5585,7 @@ export default function Home() {
                   animate={{ opacity: 1, y: 0 }}
                   exit={reduceMotion ? undefined : { opacity: 0, y: -4 }}
                   transition={APPLE_FLUID}
-                  className="grid grid-cols-1 gap-4"
+                  className="grid grid-cols-1 gap-2.5"
                 >
                   <LayoutGroup id="unit-cards">
                     {visibleUnits.map((item) => {
@@ -5548,13 +5595,13 @@ export default function Home() {
                           key={item.id}
                           layout="position"
                           transition={APPLE_FLUID}
-                          whileTap={{ scale: 0.96 }}
+                          whileTap={{ scale: 0.98 }}
                           className={`overflow-hidden rounded-2xl ${cardShellClass}`}
                         >
                           <motion.button
                             type="button"
                             aria-expanded={expanded}
-                            whileTap={{ scale: 0.96 }}
+                            whileTap={{ scale: 0.98 }}
                             transition={APPLE_SNAPPY}
                             onClick={() => {
                               triggerHaptic("light");
@@ -5566,13 +5613,13 @@ export default function Home() {
                           >
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-2">
-                                <h2 className="text-lg font-semibold">
+                                <h2 className="text-base font-semibold tabular-nums">
                                   {item.label}
                                 </h2>
                                 <PaymentStatusBadge
                                   status={item.paymentStatus}
                                   isMobile
-                                  className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${statusTone(item.paymentStatus, isNightMode)}`}
+                                  className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${statusTone(item.paymentStatus, isNightMode)}`}
                                 />
                                 <span className={occupancyTone(isNightMode)}>
                                   {item.status}
@@ -5649,7 +5696,9 @@ export default function Home() {
                                 }
                                 className="overflow-hidden origin-top"
                               >
-                                <div className="px-4 pb-4">
+                                <div
+                                  className={`border-t px-4 py-3 ${hairlineBorderClass}`}
+                                >
                                   {renderUnitEditor(item)}
                                 </div>
                               </motion.div>
@@ -5747,7 +5796,24 @@ export default function Home() {
             </section>
           </>
         )}
-
+            </motion.div>
+          ) : activeTab === "expenses" ? (
+            <motion.div
+              key="tab-expenses"
+              initial={
+                reduceMotion
+                  ? false
+                  : { opacity: 0, y: 6, scale: 0.99 }
+              }
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={
+                reduceMotion
+                  ? undefined
+                  : { opacity: 0, y: -4, scale: 0.99 }
+              }
+              transition={TAB_PANEL_TRANSITION}
+              className="flex flex-col gap-3"
+            >
         <section className={`rounded-2xl p-5 sm:p-6 ${cardShellClass}`}>
           <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
             <div>
@@ -5880,7 +5946,24 @@ export default function Home() {
             </ul>
           )}
         </section>
-
+            </motion.div>
+          ) : (
+            <motion.div
+              key="tab-ledger"
+              initial={
+                reduceMotion
+                  ? false
+                  : { opacity: 0, y: 6, scale: 0.99 }
+              }
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={
+                reduceMotion
+                  ? undefined
+                  : { opacity: 0, y: -4, scale: 0.99 }
+              }
+              transition={TAB_PANEL_TRANSITION}
+              className="flex flex-col gap-3"
+            >
         <section className={`rounded-2xl p-4 sm:p-6 ${cardShellClass}`}>
           <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
             <div>
@@ -6229,8 +6312,183 @@ export default function Home() {
             </div>
           )}
         </section>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
       </main>
+
+      <nav
+        aria-label="Primary"
+        className="pointer-events-none fixed bottom-5 left-1/2 z-40 flex w-full max-w-6xl -translate-x-1/2 items-center justify-center gap-3 px-4"
+      >
+        <div
+          className={`pointer-events-auto flex items-center gap-1 rounded-full p-1.5 ${
+            isNightMode
+              ? "border border-white/15 bg-[#1C1C1E]/60 shadow-[0_16px_40px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.2)] backdrop-blur-2xl backdrop-saturate-150"
+              : "border border-white/80 bg-white/60 shadow-[0_12px_32px_rgba(0,0,0,0.12),inset_0_1px_1px_rgba(255,255,255,0.95)] backdrop-blur-2xl backdrop-saturate-150"
+          }`}
+        >
+          {dockTabs.map((tab) => {
+            const selected = activeTab === tab.id;
+            return (
+              <motion.button
+                key={tab.id}
+                type="button"
+                whileTap={{ scale: 0.96 }}
+                transition={APPLE_SNAPPY}
+                onClick={() => {
+                  triggerHaptic("selection");
+                  setActiveTab(tab.id);
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                className={`relative flex flex-col items-center rounded-full px-4 py-1.5 ${
+                  selected
+                    ? isNightMode
+                      ? "text-white"
+                      : "text-slate-900"
+                    : mutedTextClass
+                }`}
+                aria-current={selected ? "page" : undefined}
+              >
+                {selected ? (
+                  <motion.div
+                    layoutId="liquidGlassActiveTab"
+                    className={`absolute inset-0 rounded-full ${
+                      isNightMode
+                        ? "bg-white/15 shadow-[0_2px_10px_rgba(0,0,0,0.3),inset_0_1px_1px_rgba(255,255,255,0.25)]"
+                        : "bg-white/85 shadow-[0_2px_10px_rgba(0,0,0,0.08),inset_0_1px_1px_rgba(255,255,255,1)]"
+                    }`}
+                    transition={APPLE_SNAPPY}
+                  />
+                ) : null}
+                <span className="relative z-10 flex flex-col items-center gap-0.5">
+                  {tab.id === "units" ? (
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      className="h-5 w-5"
+                      aria-hidden="true"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1v-9.5Z"
+                      />
+                    </svg>
+                  ) : tab.id === "ledger" ? (
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      className="h-5 w-5"
+                      aria-hidden="true"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        d="M7 4h10a2 2 0 0 1 2 2v14l-3-2-3 2-3-2-3 2V6a2 2 0 0 1 2-2Z"
+                      />
+                      <path
+                        strokeLinecap="round"
+                        d="M9 9h6M9 13h6"
+                      />
+                    </svg>
+                  ) : (
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      className="h-5 w-5"
+                      aria-hidden="true"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        d="M6 7h12v13H6V7Z"
+                      />
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        d="M9 7V5a3 3 0 0 1 6 0v2M9 12h6M9 16h4"
+                      />
+                    </svg>
+                  )}
+                  <span className="text-[10px] font-medium leading-none">
+                    {tab.label}
+                  </span>
+                </span>
+              </motion.button>
+            );
+          })}
+        </div>
+
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.9 }}
+          transition={APPLE_SNAPPY}
+          disabled={scanningReceipt}
+          aria-label={
+            scanningReceipt ? "Scanning receipts…" : "Scan Receipts"
+          }
+          onClick={() => {
+            unlockAudio(audioCtxRef);
+            triggerHaptic("medium");
+            setActiveTab("units");
+            window.scrollTo({ top: 0, behavior: "smooth" });
+            window.requestAnimationFrame(() => {
+              scanFileInputRef.current?.click();
+            });
+          }}
+          className={`pointer-events-auto flex h-14 w-14 shrink-0 items-center justify-center rounded-full disabled:opacity-60 ${
+            isNightMode
+              ? "border border-white/15 bg-[#1C1C1E]/60 shadow-[0_16px_40px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.2)] backdrop-blur-2xl backdrop-saturate-150"
+              : "border border-white/80 bg-white/60 shadow-[0_12px_32px_rgba(0,0,0,0.12),inset_0_1px_1px_rgba(255,255,255,0.95)] backdrop-blur-2xl backdrop-saturate-150"
+          }`}
+        >
+          {scanningReceipt ? (
+            <motion.svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              className={`h-6 w-6 ${headingTextClass}`}
+              animate={{ rotate: 360 }}
+              transition={{
+                duration: 0.9,
+                ease: "linear",
+                repeat: Number.POSITIVE_INFINITY,
+              }}
+              aria-hidden="true"
+            >
+              <path
+                strokeLinecap="round"
+                d="M12 3a9 9 0 1 1-9 9"
+              />
+            </motion.svg>
+          ) : (
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              className={`h-6 w-6 ${headingTextClass}`}
+              aria-hidden="true"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"
+              />
+              <rect x="8" y="8" width="8" height="8" rx="1.5" />
+            </svg>
+          )}
+        </motion.button>
+      </nav>
 
       <AnimatePresence>
         {selectedLedgerEntry ? (
