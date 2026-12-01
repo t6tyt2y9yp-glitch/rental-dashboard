@@ -43,15 +43,25 @@ const ALLOWED_MIME_TYPES = new Set([
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
-const EXTERNAL_OVERLOAD_MESSAGE =
-  "AI scanner service error—please retry or check the API model.";
+/** Clean Staff-facing copy — never includes HTTP codes, model names, or raw API text. */
+const STAFF_EXTERNAL_MESSAGE =
+  "Scanner is temporarily unavailable—please tap Retry.";
 
 function jsonError(
   errorType: ReceiptErrorType,
   message: string,
   status: number,
+  adminDetails?: string,
 ) {
-  return Response.json({ errorType, message, error: message }, { status });
+  const body: Record<string, string> = {
+    errorType,
+    message,
+    error: message,
+  };
+  if (adminDetails) {
+    body.adminDetails = adminDetails;
+  }
+  return Response.json(body, { status });
 }
 
 function getGeminiErrorStatus(error: unknown) {
@@ -238,6 +248,51 @@ function publicErrorMessage(error: unknown, apiKey: string) {
   return message.split(apiKey).join("[redacted]");
 }
 
+function shortAdminReason(error: unknown, apiKey: string) {
+  const raw = publicErrorMessage(error, apiKey)
+    .replace(/\s+/g, " ")
+    .replace(/gemini-[\w.-]+/gi, "model")
+    .trim();
+  if (!raw) {
+    return "unknown error";
+  }
+  return raw.length > 120 ? `${raw.slice(0, 117)}…` : raw;
+}
+
+/** Technical diagnostic line for Admin only — never sent as Staff `message`. */
+function buildAdminDetails(error: unknown, apiKey: string): string {
+  const status = getGeminiErrorStatus(error);
+  const text = getGeminiErrorText(error);
+  const timedOut =
+    status === 504 || /timeout|timed out|DEADLINE_EXCEEDED/i.test(text);
+
+  if (timedOut) {
+    return "[TIMEOUT] Request timed out.";
+  }
+  if (status === 429 || /429|RESOURCE_EXHAUSTED|rate.?limit|quota/i.test(text)) {
+    return "[429] Gemini rate/quota limit reached—wait 1 minute and retry.";
+  }
+  if (status === 503 || /503|UNAVAILABLE|overloaded/i.test(text)) {
+    return "[503] Gemini server overloaded.";
+  }
+  if (status === 404 || /404|NOT_FOUND/i.test(text)) {
+    return `[404] API error: ${shortAdminReason(error, apiKey)}`;
+  }
+  if (status === 403 || /403|PERMISSION_DENIED/i.test(text)) {
+    return `[403] API error: ${shortAdminReason(error, apiKey)}`;
+  }
+  if (status === 401 || /401|UNAUTHENTICATED/i.test(text)) {
+    return `[401] API error: ${shortAdminReason(error, apiKey)}`;
+  }
+  if (status === 400 || /400|INVALID_ARGUMENT/i.test(text)) {
+    return `[400] API error: ${shortAdminReason(error, apiKey)}`;
+  }
+  if (Number.isFinite(status) && status > 0) {
+    return `[${status}] API error: ${shortAdminReason(error, apiKey)}`;
+  }
+  return `[API] ${shortAdminReason(error, apiKey)}`;
+}
+
 function isExternalOverloadError(error: unknown) {
   const status = getGeminiErrorStatus(error);
   // Gemini HTTP / API failures are always server/external — never IMAGE_ERROR.
@@ -370,8 +425,9 @@ export async function POST(request: Request) {
   if (!apiKey) {
     return jsonError(
       "EXTERNAL_OVERLOAD",
-      "Server is missing GEMINI_API_KEY.",
+      STAFF_EXTERNAL_MESSAGE,
       500,
+      "[500] Server is missing GEMINI_API_KEY.",
     );
   }
 
@@ -396,7 +452,12 @@ export async function POST(request: Request) {
     const response = await generateReceiptWithRetry(ai, image);
 
     if (!response.text) {
-      return jsonError("EXTERNAL_OVERLOAD", EXTERNAL_OVERLOAD_MESSAGE, 503);
+      return jsonError(
+        "EXTERNAL_OVERLOAD",
+        STAFF_EXTERNAL_MESSAGE,
+        503,
+        "[503] Gemini server overloaded.",
+      );
     }
 
     try {
@@ -406,16 +467,25 @@ export async function POST(request: Request) {
       return jsonError("IMAGE_ERROR", message, 422);
     }
   } catch (error) {
-    // Gemini SDK / HTTP failures stay EXTERNAL_OVERLOAD with a clean message —
-    // never forward raw JSON or model IDs to the UI as IMAGE_ERROR.
+    // Staff gets a clean message; Admin gets status/reason via adminDetails.
     if (isExternalOverloadError(error)) {
-      return jsonError("EXTERNAL_OVERLOAD", EXTERNAL_OVERLOAD_MESSAGE, 503);
+      return jsonError(
+        "EXTERNAL_OVERLOAD",
+        STAFF_EXTERNAL_MESSAGE,
+        503,
+        buildAdminDetails(error, apiKey),
+      );
     }
 
     console.error(
       "Receipt extraction failed:",
       publicErrorMessage(error, apiKey),
     );
-    return jsonError("EXTERNAL_OVERLOAD", EXTERNAL_OVERLOAD_MESSAGE, 502);
+    return jsonError(
+      "EXTERNAL_OVERLOAD",
+      STAFF_EXTERNAL_MESSAGE,
+      502,
+      buildAdminDetails(error, apiKey),
+    );
   }
 }

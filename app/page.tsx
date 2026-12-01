@@ -180,11 +180,17 @@ type ReceiptErrorType = "EXTERNAL_OVERLOAD" | "IMAGE_ERROR";
 
 type BatchFailedItem = {
   fileName: string;
+  /** Clean Staff-facing reason (no HTTP codes / API internals). */
   reason: string;
   errorType: ReceiptErrorType;
+  /** Admin-only diagnostic (e.g. "[429] Gemini rate/quota…"). */
+  adminDetails?: string | null;
   /** Kept for EXTERNAL_OVERLOAD so Retry can re-scan without a retake. */
   file?: File;
 };
+
+const STAFF_SCANNER_UNAVAILABLE_MESSAGE =
+  "Scanner is temporarily unavailable—please tap Retry.";
 
 type BatchProgress = {
   current: number;
@@ -1117,7 +1123,11 @@ function mapUnits(unitRows: UnitRow[], paymentRows: PaymentRow[]): DashboardUnit
             : "",
         billingPeriod:
           typeof row.billing_period === "string" ? row.billing_period.trim() : "",
-        scannedBillingPeriod: null,
+        scannedBillingPeriod:
+          typeof row.scanned_billing_period === "string" &&
+          row.scanned_billing_period.trim()
+            ? row.scanned_billing_period.trim()
+            : null,
         rentPaid: moneyToInput(row.rent_paid),
         electricityPaid: moneyToInput(row.electricity_paid),
         amountPaid: moneyToInput(row.total_paid ?? row.amount_paid),
@@ -1808,7 +1818,7 @@ async function uploadReceiptImage(unitId: string, dataUrl: string) {
     throw new Error("Supabase is not configured.");
   }
 
-  const path = `${unitId}/${crypto.randomUUID()}.jpg`;
+  const path = `drafts/${unitId}-${Date.now()}.jpg`;
   const { error } = await supabase.storage.from("receipts").upload(path, dataUrlToBlob(dataUrl), {
     contentType: "image/jpeg",
     upsert: false,
@@ -1819,6 +1829,39 @@ async function uploadReceiptImage(unitId: string, dataUrl: string) {
   }
 
   return supabase.storage.from("receipts").getPublicUrl(path).data.publicUrl;
+}
+
+function nullableNumberFromInput(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const amount = Number(trimmed);
+  return Number.isFinite(amount) ? amount : null;
+}
+
+/** Draft fields persisted on Units so scans/edits survive reload and account switches. */
+function unitDraftDbPayload(unit: DashboardUnit): Record<string, unknown> {
+  return {
+    receipt_url: unit.receiptUrl,
+    previous_reading: nullableNumberFromInput(unit.previousReading),
+    current_reading: nullableNumberFromInput(unit.currentReading),
+    payment_date: unit.paymentDate.trim() || null,
+    billing_period: unit.billingPeriod.trim() || null,
+    rent_paid: nullableNumberFromInput(unit.rentPaid),
+    electricity_paid: nullableNumberFromInput(unit.electricityPaid),
+    total_paid: nullableNumberFromInput(unit.amountPaid),
+    payment_method: unit.paymentMethod || null,
+    scanned_billing_period: unit.scannedBillingPeriod,
+    status: unit.status,
+  };
+}
+
+function isMissingColumnError(message: string, column: string) {
+  return (
+    message.includes(column) &&
+    /column|schema cache|does not exist|Could not find/i.test(message)
+  );
 }
 
 const RECEIPTS_BUCKET = "receipts";
@@ -1937,9 +1980,7 @@ export default function Home() {
     }
   }
   const lastRateUpdatedAtRef = useRef<string | null>(null);
-  const persistRateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null,
-  );
+  const persistRateTimerRef = useRef<number | null>(null);
   const [scanningReceipt, setScanningReceipt] = useState(false);
   const [batchProgress, setBatchProgress] = useState<BatchProgress | null>(null);
   const [batchMatched, setBatchMatched] = useState<BatchMatchedUnit[]>([]);
@@ -1972,6 +2013,18 @@ export default function Home() {
   const [deletePeriodPassword, setDeletePeriodPassword] = useState("");
   const [deletePeriodError, setDeletePeriodError] = useState<string | null>(null);
   const [deletingPeriodFiles, setDeletingPeriodFiles] = useState(false);
+  const [unitSaveStatuses, setUnitSaveStatuses] = useState<
+    Record<string, "saving" | "saved" | "error">
+  >({});
+  const draftSaveTimersRef = useRef<Map<string, number>>(new Map());
+  const draftSaveInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const draftSaveQueuedIdsRef = useRef<Set<string>>(new Set());
+  const savedStatusClearTimersRef = useRef<Map<string, number>>(new Map());
+  /** Optional Units columns — disabled after a schema-cache miss so drafts still save. */
+  const unitsDraftColumnsRef = useRef({
+    scanned_billing_period: true,
+    payment_method: true,
+  });
 
   const isAdmin = isAdminEmail(user?.email);
   const roleLabel = isAdmin ? "Admin" : "Staff";
@@ -2049,13 +2102,16 @@ export default function Home() {
 
   function applyElectricityRateMeta(
     meta: ElectricityRateMeta,
-    options?: { showNotice?: boolean },
+    options?: { showNotice?: boolean; allowClear?: boolean },
   ) {
     if (meta.rate != null) {
       const text = String(meta.rate);
       setElectricityRateInput(text);
       writeStoredElectricityRate(text);
-    } else {
+    } else if (options?.allowClear !== false && meta.updatedAt) {
+      // Only blank the input when Supabase recorded an intentional clear
+      // (Start New Month / explicit wipe). Never wipe a valid rate because
+      // Units simply have no stamp yet.
       setElectricityRateInput("");
       clearStoredElectricityRate();
     }
@@ -2085,13 +2141,20 @@ export default function Home() {
   }
 
   useEffect(() => {
+    // Seed from local cache only when empty — never overwrite a valid value with "".
     const cached = readStoredElectricityRate();
     if (
       cached !== "" &&
       Number.isFinite(Number(cached)) &&
       Number(cached) > 0
     ) {
-      setElectricityRateInput(cached);
+      setElectricityRateInput((current) =>
+        current !== "" &&
+        Number.isFinite(Number(current)) &&
+        Number(current) > 0
+          ? current
+          : cached,
+      );
     }
   }, []);
 
@@ -2134,9 +2197,23 @@ export default function Home() {
 
     let cancelled = false;
 
+    function clearDraftSaveTimers() {
+      for (const timer of draftSaveTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      draftSaveTimersRef.current.clear();
+      draftSaveQueuedIdsRef.current.clear();
+      for (const timer of savedStatusClearTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      savedStatusClearTimersRef.current.clear();
+    }
+
     async function loadDashboard() {
       if (!sessionUserId) {
         if (!cancelled) {
+          clearDraftSaveTimers();
+          setUnitSaveStatuses({});
           setUnits([]);
           setLedger([]);
           setExpenses([]);
@@ -2158,6 +2235,9 @@ export default function Home() {
         return;
       }
 
+      // Fresh hydrate from Units — shared draft state for Staff and Admin.
+      clearDraftSaveTimers();
+      setUnitSaveStatuses({});
       setLoading(true);
       setExpensesLoading(true);
       setLoadError(null);
@@ -2221,11 +2301,37 @@ export default function Home() {
         a.label.localeCompare(b.label, undefined, { numeric: true }),
       );
       const labels = new Map(mapped.map((unit) => [unit.id, unit.label]));
+      unitsRef.current = mapped;
       setUnits(mapped);
       setLedger(paymentsToLedger(safePaymentRows, labels));
 
+      // Prefer Supabase Units.electricity_rate on every login / account switch.
       const rateMeta = rateMetaFromUnitRows(safeUnitRows);
-      applyElectricityRateMeta(rateMeta, { showNotice: true });
+      if (rateMeta.rate != null) {
+        applyElectricityRateMeta(rateMeta, { showNotice: true });
+      } else if (rateMeta.updatedAt) {
+        // Intentional clear (billing rollover) — blank is correct.
+        applyElectricityRateMeta(rateMeta, {
+          showNotice: true,
+          allowClear: true,
+        });
+      } else {
+        // No Supabase rate yet: keep any valid cache/input and push it up so
+        // the next login hydrates from Units instead of localStorage alone.
+        const cached = readStoredElectricityRate();
+        const fallback =
+          cached !== "" &&
+          Number.isFinite(Number(cached)) &&
+          Number(cached) > 0
+            ? cached
+            : "";
+        if (fallback) {
+          setElectricityRateInput(fallback);
+          void writeElectricityRateToUnits(Number(fallback), {
+            showNotice: false,
+          });
+        }
+      }
 
       if (paymentError) {
         setLoadError(formatAlert(paymentError.message));
@@ -2474,7 +2580,10 @@ export default function Home() {
     );
   }, [deletePeriodTarget, periodsWithReceiptFiles]);
 
-  async function writeElectricityRateToUnits(rate: number | null) {
+  async function writeElectricityRateToUnits(
+    rate: number | null,
+    options?: { showNotice?: boolean },
+  ) {
     if (!supabase) {
       return;
     }
@@ -2510,7 +2619,7 @@ export default function Home() {
         updatedBy,
         updatedAt,
       },
-      { showNotice: true },
+      { showNotice: options?.showNotice ?? true },
     );
   }
 
@@ -2541,11 +2650,20 @@ export default function Home() {
     }
 
     if (persistRateTimerRef.current) {
-      clearTimeout(persistRateTimerRef.current);
+      window.clearTimeout(persistRateTimerRef.current);
     }
-    persistRateTimerRef.current = setTimeout(() => {
+    persistRateTimerRef.current = window.setTimeout(() => {
+      persistRateTimerRef.current = null;
       void persistElectricityRate(value);
-    }, 450);
+    }, 500);
+  }
+
+  function flushPersistElectricityRate(value?: string) {
+    if (persistRateTimerRef.current) {
+      window.clearTimeout(persistRateTimerRef.current);
+      persistRateTimerRef.current = null;
+    }
+    void persistElectricityRate(value ?? electricityRateInput);
   }
 
   async function clearElectricityRateEverywhere() {
@@ -2558,10 +2676,7 @@ export default function Home() {
     if (!isAdmin) {
       return;
     }
-    patchUnit(item.id, {
-      billingPeriod: next,
-      message: null,
-    });
+    editUnitDraftField(item.id, { billingPeriod: next });
   }
 
   async function signIn(event: FormEvent<HTMLFormElement>) {
@@ -2597,6 +2712,11 @@ export default function Home() {
 
     setSigningOut(true);
     setLoginError(null);
+    try {
+      await flushAllPendingUnitDraftSaves();
+    } catch (error) {
+      console.error("Failed to flush unit draft saves before sign out:", error);
+    }
     const { error } = await supabase.auth.signOut();
     setSigningOut(false);
 
@@ -2653,9 +2773,172 @@ export default function Home() {
   }
 
   function patchUnit(id: string, patch: Partial<DashboardUnit>) {
-    setUnits((current) =>
-      current.map((item) => (item.id === id ? { ...item, ...patch } : item)),
-    );
+    setUnits((current) => {
+      const next = current.map((item) =>
+        item.id === id ? { ...item, ...patch } : item,
+      );
+      unitsRef.current = next;
+      return next;
+    });
+  }
+
+  function setUnitSaveStatus(
+    unitId: string,
+    status: "saving" | "saved" | "error" | null,
+  ) {
+    const clearTimer = savedStatusClearTimersRef.current.get(unitId);
+    if (clearTimer) {
+      window.clearTimeout(clearTimer);
+      savedStatusClearTimersRef.current.delete(unitId);
+    }
+
+    setUnitSaveStatuses((current) => {
+      if (status === null) {
+        if (!(unitId in current)) {
+          return current;
+        }
+        const next = { ...current };
+        delete next[unitId];
+        return next;
+      }
+      return { ...current, [unitId]: status };
+    });
+
+    if (status === "saved") {
+      const timer = window.setTimeout(() => {
+        savedStatusClearTimersRef.current.delete(unitId);
+        setUnitSaveStatuses((current) => {
+          if (current[unitId] !== "saved") {
+            return current;
+          }
+          const next = { ...current };
+          delete next[unitId];
+          return next;
+        });
+      }, 2000);
+      savedStatusClearTimersRef.current.set(unitId, timer);
+    }
+  }
+
+  async function persistUnitDraftNow(unitId: string) {
+    if (!supabase) {
+      setUnitSaveStatus(unitId, "error");
+      return;
+    }
+
+    const unit = unitsRef.current.find((row) => row.id === unitId);
+    if (!unit) {
+      return;
+    }
+
+    setUnitSaveStatus(unitId, "saving");
+
+    const payload = unitDraftDbPayload(unit);
+    if (!unitsDraftColumnsRef.current.scanned_billing_period) {
+      delete payload.scanned_billing_period;
+    }
+    if (!unitsDraftColumnsRef.current.payment_method) {
+      delete payload.payment_method;
+    }
+
+    let { error } = await supabase
+      .from("Units")
+      .update(payload)
+      .eq("id", unitId);
+
+    // Drop optional columns that are not in this project's Units schema, then retry.
+    for (let attempt = 0; attempt < 2 && error; attempt += 1) {
+      let stripped = false;
+      if (
+        unitsDraftColumnsRef.current.scanned_billing_period &&
+        isMissingColumnError(error.message, "scanned_billing_period")
+      ) {
+        unitsDraftColumnsRef.current.scanned_billing_period = false;
+        delete payload.scanned_billing_period;
+        stripped = true;
+      }
+      if (
+        unitsDraftColumnsRef.current.payment_method &&
+        isMissingColumnError(error.message, "payment_method")
+      ) {
+        unitsDraftColumnsRef.current.payment_method = false;
+        delete payload.payment_method;
+        stripped = true;
+      }
+      if (!stripped) {
+        break;
+      }
+      ({ error } = await supabase
+        .from("Units")
+        .update(payload)
+        .eq("id", unitId));
+    }
+
+    if (error) {
+      console.error("Unit draft save failed:", error);
+      setUnitSaveStatus(unitId, "error");
+      patchUnit(unitId, { message: formatAlert(error.message) });
+      return;
+    }
+
+    setUnitSaveStatus(unitId, "saved");
+  }
+
+  function queueUnitDraftSave(unitId: string, delayMs = 500) {
+    draftSaveQueuedIdsRef.current.add(unitId);
+    const existing = draftSaveTimersRef.current.get(unitId);
+    if (existing) {
+      window.clearTimeout(existing);
+    }
+    const timer = window.setTimeout(() => {
+      draftSaveTimersRef.current.delete(unitId);
+      void flushUnitDraftSave(unitId);
+    }, delayMs);
+    draftSaveTimersRef.current.set(unitId, timer);
+  }
+
+  async function flushUnitDraftSave(unitId: string) {
+    const existingTimer = draftSaveTimersRef.current.get(unitId);
+    if (existingTimer) {
+      window.clearTimeout(existingTimer);
+      draftSaveTimersRef.current.delete(unitId);
+    }
+    draftSaveQueuedIdsRef.current.delete(unitId);
+
+    const prior = draftSaveInFlightRef.current.get(unitId);
+    if (prior) {
+      await prior;
+    }
+
+    const run = persistUnitDraftNow(unitId).finally(() => {
+      if (draftSaveInFlightRef.current.get(unitId) === run) {
+        draftSaveInFlightRef.current.delete(unitId);
+      }
+    });
+    draftSaveInFlightRef.current.set(unitId, run);
+    await run;
+  }
+
+  async function flushAllPendingUnitDraftSaves() {
+    const ids = new Set<string>([
+      ...draftSaveQueuedIdsRef.current,
+      ...draftSaveTimersRef.current.keys(),
+      ...draftSaveInFlightRef.current.keys(),
+    ]);
+    await Promise.all([...ids].map((id) => flushUnitDraftSave(id)));
+  }
+
+  function editUnitDraftField(
+    unitId: string,
+    patch: Partial<DashboardUnit>,
+    options?: { immediate?: boolean },
+  ) {
+    patchUnit(unitId, { ...patch, message: null });
+    if (options?.immediate) {
+      void flushUnitDraftSave(unitId);
+      return;
+    }
+    queueUnitDraftSave(unitId);
   }
 
   async function clearBalance(item: DashboardUnit) {
@@ -2711,70 +2994,41 @@ export default function Home() {
       return;
     }
 
+    setUnitSaveStatus(item.id, "saving");
     const { error } = await supabase
       .from("Units")
       .update({ status })
       .eq("id", item.id);
 
     if (error) {
+      setUnitSaveStatus(item.id, "error");
       patchUnit(item.id, {
         status: item.status,
         message: formatAlert(error.message),
       });
+      return;
     }
+
+    setUnitSaveStatus(item.id, "saved");
   }
 
   async function changeMethod(item: DashboardUnit, paymentMethod: PaymentMethod) {
-    patchUnit(item.id, { paymentMethod, message: null });
-    if (!supabase) {
-      patchUnit(item.id, {
-        paymentMethod: item.paymentMethod,
-        message: formatAlert("Supabase is not configured."),
-      });
+    // Persist draft method on Units immediately — do not insert a Payments row.
+    editUnitDraftField(item.id, { paymentMethod }, { immediate: true });
+
+    if (!supabase || !item.paymentId) {
       return;
     }
 
-    if (item.paymentId) {
-      const { error } = await supabase
-        .from("Payments")
-        .update({ payment_method: paymentMethod })
-        .eq("id", item.paymentId);
-
-      if (error) {
-        patchUnit(item.id, {
-          paymentMethod: item.paymentMethod,
-          message: formatAlert(error.message),
-        });
-      }
-      return;
-    }
-
-    const { data, error } = await supabase
+    // Keep an existing ledger payment method in sync when already linked.
+    const { error } = await supabase
       .from("Payments")
-      .insert({
-        unit_id: item.id,
-        base_rent: item.baseRent,
-        electricity_fee: 0,
-        kwh_reading: null,
-        total_due: item.baseRent,
-        status: item.paymentStatus,
-        payment_method: paymentMethod,
-      })
-      .select("id")
-      .single();
+      .update({ payment_method: paymentMethod })
+      .eq("id", item.paymentId);
 
     if (error) {
-      patchUnit(item.id, {
-        paymentMethod: item.paymentMethod,
-        message: formatAlert(error.message),
-      });
-      return;
+      patchUnit(item.id, { message: formatAlert(error.message) });
     }
-
-    patchUnit(item.id, {
-      paymentId: String(data.id),
-      paymentStatus: item.paymentStatus,
-    });
   }
 
   const activeBillingPeriod = useMemo(() => {
@@ -2896,6 +3150,12 @@ export default function Home() {
           receipt_url: null,
           billing_period: nextPeriod,
         };
+        if (unitsDraftColumnsRef.current.payment_method) {
+          payload.payment_method = null;
+        }
+        if (unitsDraftColumnsRef.current.scanned_billing_period) {
+          payload.scanned_billing_period = null;
+        }
 
         if (hasValidCurrent) {
           payload.previous_reading = currentNum;
@@ -2905,7 +3165,28 @@ export default function Home() {
           payload.payment_status = "Unpaid";
         }
 
-        await supabase.from("Units").update(payload).eq("id", unit.id);
+        const { error } = await supabase
+          .from("Units")
+          .update(payload)
+          .eq("id", unit.id);
+
+        if (
+          error &&
+          unitsDraftColumnsRef.current.scanned_billing_period &&
+          isMissingColumnError(error.message, "scanned_billing_period")
+        ) {
+          unitsDraftColumnsRef.current.scanned_billing_period = false;
+          delete payload.scanned_billing_period;
+          await supabase.from("Units").update(payload).eq("id", unit.id);
+        } else if (
+          error &&
+          unitsDraftColumnsRef.current.payment_method &&
+          isMissingColumnError(error.message, "payment_method")
+        ) {
+          unitsDraftColumnsRef.current.payment_method = false;
+          delete payload.payment_method;
+          await supabase.from("Units").update(payload).eq("id", unit.id);
+        }
       }),
     );
   }
@@ -3313,6 +3594,8 @@ export default function Home() {
     const readingMismatch = ocrReadingMismatch(item);
     const billingMismatch = hasBillingPeriodMismatch(item);
 
+    const saveStatus = unitSaveStatuses[item.id];
+
     return (
       <div
         className={
@@ -3321,6 +3604,28 @@ export default function Home() {
             : "flex flex-col gap-4"
         }
       >
+        {saveStatus ? (
+          <p
+            className={`text-xs font-medium ${split ? "sm:col-span-2" : ""} ${
+              saveStatus === "saving"
+                ? mutedTextClass
+                : saveStatus === "saved"
+                  ? isNightMode
+                    ? "text-emerald-400"
+                    : "text-emerald-700"
+                  : isNightMode
+                    ? "text-red-300"
+                    : "text-rose-700"
+            }`}
+            aria-live="polite"
+          >
+            {saveStatus === "saving"
+              ? "Saving…"
+              : saveStatus === "saved"
+                ? "Saved"
+                : "Save failed"}
+          </p>
+        ) : null}
         {item.receiptUrl ? (
           <ReceiptThumbnail
             receiptUrl={item.receiptUrl}
@@ -3382,10 +3687,15 @@ export default function Home() {
               if (!isAdmin) {
                 return;
               }
-              patchUnit(item.id, {
+              editUnitDraftField(item.id, {
                 previousReading: event.target.value,
-                message: null,
               });
+            }}
+            onBlur={() => {
+              if (!isAdmin) {
+                return;
+              }
+              void flushUnitDraftSave(item.id);
             }}
             placeholder="Previous kWh"
             className={`${fieldClass}${
@@ -3406,11 +3716,13 @@ export default function Home() {
             inputMode="decimal"
             value={item.currentReading}
             onChange={(event) =>
-              patchUnit(item.id, {
+              editUnitDraftField(item.id, {
                 currentReading: event.target.value,
-                message: null,
               })
             }
+            onBlur={() => {
+              void flushUnitDraftSave(item.id);
+            }}
             placeholder="Current kWh"
             className={fieldClass}
           />
@@ -3421,11 +3733,15 @@ export default function Home() {
             type="date"
             value={item.paymentDate}
             onChange={(event) =>
-              patchUnit(item.id, {
-                paymentDate: event.target.value,
-                message: null,
-              })
+              editUnitDraftField(
+                item.id,
+                { paymentDate: event.target.value },
+                { immediate: true },
+              )
             }
+            onBlur={() => {
+              void flushUnitDraftSave(item.id);
+            }}
             className={fieldClass}
           />
         </label>
@@ -3438,6 +3754,12 @@ export default function Home() {
             disabled={!isAdmin}
             onChange={(event) => {
               changeBillingPeriod(item, event.target.value);
+            }}
+            onBlur={() => {
+              if (!isAdmin) {
+                return;
+              }
+              void flushUnitDraftSave(item.id);
             }}
             placeholder={billingPeriodPlaceholder}
             className={`${fieldClass}${
@@ -3458,11 +3780,13 @@ export default function Home() {
             inputMode="decimal"
             value={item.rentPaid}
             onChange={(event) =>
-              patchUnit(item.id, {
+              editUnitDraftField(item.id, {
                 rentPaid: event.target.value,
-                message: null,
               })
             }
+            onBlur={() => {
+              void flushUnitDraftSave(item.id);
+            }}
             placeholder="2500"
             className={fieldClass}
           />
@@ -3476,11 +3800,13 @@ export default function Home() {
             inputMode="decimal"
             value={item.electricityPaid}
             onChange={(event) =>
-              patchUnit(item.id, {
+              editUnitDraftField(item.id, {
                 electricityPaid: event.target.value,
-                message: null,
               })
             }
+            onBlur={() => {
+              void flushUnitDraftSave(item.id);
+            }}
             placeholder="126"
             className={fieldClass}
           />
@@ -3494,11 +3820,13 @@ export default function Home() {
             inputMode="decimal"
             value={item.amountPaid}
             onChange={(event) =>
-              patchUnit(item.id, {
+              editUnitDraftField(item.id, {
                 amountPaid: event.target.value,
-                message: null,
               })
             }
+            onBlur={() => {
+              void flushUnitDraftSave(item.id);
+            }}
             placeholder="2626"
             className={fieldClass}
           />
@@ -3740,7 +4068,11 @@ export default function Home() {
   function parseReceiptApiError(
     payload: unknown,
     responseOk: boolean,
-  ): { errorType: ReceiptErrorType; message: string } | null {
+  ): {
+    errorType: ReceiptErrorType;
+    message: string;
+    adminDetails: string | null;
+  } | null {
     if (responseOk) {
       return null;
     }
@@ -3752,27 +4084,31 @@ export default function Home() {
           ? record.message
           : typeof record.error === "string"
             ? record.error
-            : "Receipt extraction failed.";
+            : STAFF_SCANNER_UNAVAILABLE_MESSAGE;
+      const adminDetails =
+        typeof record.adminDetails === "string" && record.adminDetails.trim()
+          ? record.adminDetails.trim()
+          : null;
       const errorType: ReceiptErrorType =
         record.errorType === "EXTERNAL_OVERLOAD" ||
         record.errorType === "IMAGE_ERROR"
           ? record.errorType
-          : /404|NOT_FOUND|400|401|403|503|429|500|overloaded|unavailable|rate.?limit|timeout|network|AI scanner service error/i.test(
-                message,
+          : /404|NOT_FOUND|400|401|403|503|429|500|overloaded|unavailable|rate.?limit|timeout|network|scanner is temporarily unavailable/i.test(
+                `${message} ${adminDetails ?? ""}`,
               )
             ? "EXTERNAL_OVERLOAD"
             : "IMAGE_ERROR";
       const cleanMessage =
-        errorType === "EXTERNAL_OVERLOAD" &&
-        (/[{[]/.test(message) || /NOT_FOUND|INVALID_ARGUMENT/i.test(message))
-          ? "AI scanner service error—please retry or check the API model."
+        errorType === "EXTERNAL_OVERLOAD"
+          ? STAFF_SCANNER_UNAVAILABLE_MESSAGE
           : message;
-      return { errorType, message: cleanMessage };
+      return { errorType, message: cleanMessage, adminDetails };
     }
 
     return {
       errorType: "EXTERNAL_OVERLOAD",
-      message: "AI scanner service error—please retry or check the API model.",
+      message: STAFF_SCANNER_UNAVAILABLE_MESSAGE,
+      adminDetails: "[API] Scanner request failed.",
     };
   }
 
@@ -3796,9 +4132,8 @@ export default function Home() {
         matched: null,
         failed: {
           fileName: file.name,
-          reason: formatAlert(
-            "AI scanner service error—please retry or check the API model.",
-          ),
+          reason: STAFF_SCANNER_UNAVAILABLE_MESSAGE,
+          adminDetails: "[TIMEOUT] Request timed out.",
           errorType: "EXTERNAL_OVERLOAD",
           file,
         },
@@ -3811,7 +4146,8 @@ export default function Home() {
         matched: null,
         failed: {
           fileName: file.name,
-          reason: formatAlert(apiError.message),
+          reason: apiError.message,
+          adminDetails: apiError.adminDetails,
           errorType: apiError.errorType,
           file:
             apiError.errorType === "EXTERNAL_OVERLOAD" ? file : undefined,
@@ -3865,12 +4201,13 @@ export default function Home() {
           ? error.message
           : "Could not store the receipt image.",
       );
+      const unitPatch = unitPatchFromExtraction(extraction, null);
       setUnits((prev) => {
         const next = prev.map((unit) =>
           unit.id === matched.id
             ? {
                 ...unit,
-                ...unitPatchFromExtraction(extraction, null),
+                ...unitPatch,
                 message: uploadMessage,
               }
             : unit,
@@ -3878,6 +4215,8 @@ export default function Home() {
         unitsRef.current = next;
         return next;
       });
+      // Persist OCR draft fields without the image so Staff/Admin still share values.
+      await persistUnitDraftNow(matched.id);
       return {
         matched: {
           unitId: matched.id,
@@ -3886,9 +4225,8 @@ export default function Home() {
         },
         failed: {
           fileName: file.name,
-          reason: formatAlert(
-            `Matched ${matched.label}, but receipt image was not stored: ${stripAlertSuffixes(uploadMessage)}`,
-          ),
+          reason: `Matched ${matched.label}, but the receipt image could not be saved—please retry.`,
+          adminDetails: `[API] Receipt image was not stored: ${stripAlertSuffixes(uploadMessage)}`,
           errorType: "EXTERNAL_OVERLOAD",
           file,
         },
@@ -3896,6 +4234,7 @@ export default function Home() {
     }
 
     // Draft only: populate editable card fields. Never auto Mark as Paid.
+    // Upload + Units update happen immediately — do not wait for Mark as Paid.
     const unitPatch = unitPatchFromExtraction(extraction, receiptUrl);
     setUnits((prev) => {
       const next = prev.map((unit) =>
@@ -3904,6 +4243,7 @@ export default function Home() {
       unitsRef.current = next;
       return next;
     });
+    await persistUnitDraftNow(matched.id);
 
     return {
       matched: {
@@ -3967,14 +4307,14 @@ export default function Home() {
       } catch (error) {
         failedItems.push({
           fileName: file.name,
-              reason: formatAlert(
-                error instanceof Error
-                  ? error.message
-                  : "AI scanner service error—please retry or check the API model.",
-              ),
-              errorType: "EXTERNAL_OVERLOAD",
-              file,
-            });
+          reason: STAFF_SCANNER_UNAVAILABLE_MESSAGE,
+          adminDetails:
+            error instanceof Error
+              ? `[API] ${error.message}`
+              : "[API] Scanner request failed.",
+          errorType: "EXTERNAL_OVERLOAD",
+          file,
+        });
       }
 
       // Persist partial matches/failures immediately so later overloads don't wipe progress.
@@ -4772,6 +5112,9 @@ export default function Home() {
               onChange={(event) => {
                 schedulePersistElectricityRate(event.target.value);
               }}
+              onBlur={(event) => {
+                flushPersistElectricityRate(event.target.value);
+              }}
               placeholder="0.00"
               className={`${fieldClass} sm:max-w-xs`}
             />
@@ -5045,9 +5388,14 @@ export default function Home() {
                               : "Image / Receipt Error"}
                           </p>
                           <ul className="mt-2 space-y-1.5 text-sm">
-                            {items.map((item) => (
+                            {items.map((item) => {
+                              const detailText =
+                                isServer && isAdmin && item.adminDetails
+                                  ? item.adminDetails
+                                  : formatAlert(item.reason);
+                              return (
                               <li
-                                key={`${errorType}-${item.fileName}-${item.reason}`}
+                                key={`${errorType}-${item.fileName}-${detailText}`}
                                 className={`rounded-lg px-3 py-2 ${
                                   isServer
                                     ? "bg-amber-50 text-amber-900"
@@ -5074,10 +5422,11 @@ export default function Home() {
                                   }
                                 >
                                   {" "}
-                                  — {formatAlert(item.reason)}
+                                  — {detailText}
                                 </span>
                               </li>
-                            ))}
+                              );
+                            })}
                           </ul>
                         </div>
                       );
@@ -5228,6 +5577,27 @@ export default function Home() {
                                 <span className={occupancyTone(isNightMode)}>
                                   {item.status}
                                 </span>
+                                {unitSaveStatuses[item.id] ? (
+                                  <span
+                                    className={`text-[11px] font-medium ${
+                                      unitSaveStatuses[item.id] === "saving"
+                                        ? mutedTextClass
+                                        : unitSaveStatuses[item.id] === "saved"
+                                          ? isNightMode
+                                            ? "text-emerald-400"
+                                            : "text-emerald-700"
+                                          : isNightMode
+                                            ? "text-red-300"
+                                            : "text-rose-700"
+                                    }`}
+                                  >
+                                    {unitSaveStatuses[item.id] === "saving"
+                                      ? "Saving…"
+                                      : unitSaveStatuses[item.id] === "saved"
+                                        ? "Saved"
+                                        : "Save failed"}
+                                  </span>
+                                ) : null}
                               </div>
                             </div>
                             <motion.svg
@@ -5381,14 +5751,24 @@ export default function Home() {
         <section className={`rounded-2xl p-5 sm:p-6 ${cardShellClass}`}>
           <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
             <div>
-              <h2 className="text-xl font-semibold tracking-tight">
+              <h2
+                className={`text-xl font-semibold tracking-tight ${headingTextClass}`}
+              >
                 Business Expenses
               </h2>
-              <p className="mt-1 text-sm text-slate-500">
+              <p
+                className={`mt-1 text-sm ${
+                  isNightMode ? "text-zinc-300" : "text-slate-600"
+                }`}
+              >
                 Record costs outside monthly rent.
               </p>
             </div>
-            <p className="text-sm font-medium text-slate-700">
+            <p
+              className={`text-sm font-medium ${
+                isNightMode ? "text-zinc-300" : "text-slate-600"
+              }`}
+            >
               {expenses.length} {expenses.length === 1 ? "expense" : "expenses"}
               {expenses.length > 0
                 ? ` · ${peso(expenses.reduce((sum, expense) => sum + expense.amount, 0))}`
@@ -5432,33 +5812,67 @@ export default function Home() {
           </form>
 
           {expensesError ? (
-            <p className="mt-3 text-sm text-rose-700">
+            <p
+              className={`mt-3 text-sm ${
+                isNightMode ? "text-red-300" : "text-rose-700"
+              }`}
+            >
               {formatAlert(expensesError)}
             </p>
           ) : null}
 
           {expensesLoading ? (
-            <div className="mt-5 h-24 animate-pulse rounded-xl bg-slate-100" />
+            <div
+              className={`mt-5 h-24 animate-pulse rounded-xl ${
+                isNightMode ? "bg-zinc-800" : "bg-slate-100"
+              }`}
+            />
           ) : expenses.length === 0 ? (
-            <p className="mt-5 rounded-xl bg-slate-50 px-4 py-6 text-sm text-slate-500">
+            <p
+              className={`mt-5 rounded-xl px-4 py-6 text-sm ${
+                isNightMode
+                  ? "bg-[#2C2C2E] text-zinc-300"
+                  : "bg-slate-50 text-slate-600"
+              }`}
+            >
               No expenses yet.
             </p>
           ) : (
-            <ul className="mt-5 divide-y divide-slate-100">
+            <ul
+              className={`mt-5 divide-y ${
+                isNightMode ? "divide-zinc-800" : "divide-slate-100"
+              }`}
+            >
               {expenses.map((expense) => (
                 <li
                   key={expense.id}
                   className="flex flex-col gap-1 py-3 sm:flex-row sm:items-center sm:justify-between"
                 >
                   <div>
-                    <p className="font-medium text-slate-900">
+                    <p
+                      className={
+                        isNightMode
+                          ? "font-medium text-white"
+                          : "font-medium text-slate-900"
+                      }
+                    >
                       {expense.description}
                     </p>
-                    <p className="text-sm text-slate-500">
+                    <p
+                      className={`text-sm ${
+                        isNightMode ? "text-zinc-300" : "text-slate-600"
+                      }`}
+                    >
                       {formatExpenseDate(expense.expenseDate)}
                     </p>
                   </div>
-                  <p className="text-sm font-semibold text-slate-900">
+                  <p
+                    className={
+                      isNightMode
+                        ? "text-sm font-medium text-white"
+                        : "text-sm font-medium text-slate-900"
+                    }
+                  >
                     {peso(expense.amount)}
                   </p>
                 </li>
