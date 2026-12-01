@@ -49,13 +49,48 @@ const APPLE_MODAL = {
   mass: 0.95,
 } as const satisfies Transition;
 
-/** Fast tab panel cross-fade. */
-const TAB_PANEL_TRANSITION = {
-  duration: 0.18,
-  ease: [0.22, 1, 0.36, 1],
+/** Sliding Liquid Glass active capsule. */
+const LIQUID_GLASS_PILL = {
+  type: "spring",
+  stiffness: 380,
+  damping: 28,
+  mass: 0.8,
+} as const satisfies Transition;
+
+/** Directional tab panel enter spring. */
+const TAB_ENTER_SPRING = {
+  type: "spring",
+  stiffness: 320,
+  damping: 30,
+  mass: 0.85,
 } as const satisfies Transition;
 
 type DashboardTab = "units" | "ledger" | "expenses";
+
+const DASHBOARD_TAB_ORDER: DashboardTab[] = ["units", "ledger", "expenses"];
+
+const tabPanelVariants = {
+  enter: (direction: number) => ({
+    opacity: 0,
+    x: direction * 28,
+    scale: 0.985,
+  }),
+  center: {
+    opacity: 1,
+    x: 0,
+    scale: 1,
+    transition: TAB_ENTER_SPRING,
+  },
+  exit: (direction: number) => ({
+    opacity: 0,
+    x: direction * -28,
+    scale: 0.985,
+    transition: {
+      duration: 0.16,
+      ease: [0.32, 0.72, 0, 1] as [number, number, number, number],
+    },
+  }),
+};
 
 type HapticType =
   | "selection"
@@ -2043,6 +2078,7 @@ export default function Home() {
   const isAdmin = isAdminEmail(user?.email);
   const roleLabel = isAdmin ? "Admin" : "Staff";
   const [activeTab, setActiveTab] = useState<DashboardTab>("units");
+  const [tabDirection, setTabDirection] = useState(0);
   const scanFileInputRef = useRef<HTMLInputElement | null>(null);
   // Expenses is available to Admin and Staff in this file — show the tab for both.
   const dockTabs: { id: DashboardTab; label: string }[] = [
@@ -2050,6 +2086,13 @@ export default function Home() {
     { id: "ledger", label: "Ledger" },
     { id: "expenses", label: "Expenses" },
   ];
+
+  function selectDashboardTab(next: DashboardTab) {
+    const from = DASHBOARD_TAB_ORDER.indexOf(activeTab);
+    const to = DASHBOARD_TAB_ORDER.indexOf(next);
+    setTabDirection(to === from ? 0 : to > from ? 1 : -1);
+    setActiveTab(next);
+  }
 
   const hasValidElectricityRate =
     electricityRateInput !== "" &&
@@ -3065,6 +3108,35 @@ export default function Home() {
       ?.billingPeriod;
     return fromUnits?.trim() || billingPeriodPlaceholder;
   }, [billingPeriodPlaceholder, units]);
+
+  const monthlyPeriodProgress = useMemo(() => {
+    const period = activeBillingPeriod.trim();
+    const occupied = units.filter((unit) => unit.status === "Occupied");
+    const paidCount = occupied.filter((unit) => {
+      if (unit.paymentStatus !== "Paid") {
+        return false;
+      }
+      const unitPeriod = unit.billingPeriod.trim();
+      return !unitPeriod || !period || unitPeriod === period;
+    }).length;
+    const collected = ledger.reduce((sum, entry) => {
+      const entryPeriod = entry.billingPeriod?.trim() ?? "";
+      if (period && entryPeriod && entryPeriod !== period) {
+        return sum;
+      }
+      if (period && !entryPeriod) {
+        return sum;
+      }
+      return sum + (entry.amountPaid ?? entry.totalPaid ?? 0);
+    }, 0);
+    const total = occupied.length;
+    return {
+      paidCount,
+      total,
+      collected,
+      ratio: total > 0 ? Math.min(1, paidCount / total) : 0,
+    };
+  }, [activeBillingPeriod, ledger, units]);
 
   function requestBillingPeriodStep(direction: "next" | "prev") {
     triggerHaptic("selection");
@@ -5150,22 +5222,15 @@ export default function Home() {
           </div>
         ) : null}
 
-        <AnimatePresence mode="wait" initial={false}>
+        <AnimatePresence custom={tabDirection} mode="popLayout" initial={false}>
           {activeTab === "units" ? (
             <motion.div
               key="tab-units"
-              initial={
-                reduceMotion
-                  ? false
-                  : { opacity: 0, y: 6, scale: 0.99 }
-              }
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={
-                reduceMotion
-                  ? undefined
-                  : { opacity: 0, y: -4, scale: 0.99 }
-              }
-              transition={TAB_PANEL_TRANSITION}
+              custom={tabDirection}
+              variants={tabPanelVariants}
+              initial={reduceMotion ? false : "enter"}
+              animate="center"
+              exit={reduceMotion ? undefined : "exit"}
               className="flex flex-col gap-3"
             >
         <section
@@ -5278,37 +5343,76 @@ export default function Home() {
             </div>
           )}
 
-          <label
-            className={`inline-flex h-10 w-full max-w-[11rem] items-center gap-1 rounded-lg border px-2 text-sm ${hairlineBorderClass} ${
-              isNightMode ? "bg-[#2C2C2E]" : "bg-white"
-            }`}
-            title="Electricity Rate (₱ / kWh)"
-          >
-            <span className={`text-xs ${mutedTextClass}`}>₱</span>
-            <input
-              type="number"
-              min="0"
-              step="0.01"
-              inputMode="decimal"
-              aria-label="Electricity Rate per kWh"
-              value={electricityRateInput}
-              onChange={(event) => {
-                schedulePersistElectricityRate(event.target.value);
-              }}
-              onBlur={(event) => {
-                flushPersistElectricityRate(event.target.value);
-              }}
-              placeholder="0"
-              className={`h-full min-w-0 flex-1 bg-transparent text-sm tabular-nums outline-none ${
-                isNightMode
-                  ? "text-white placeholder-zinc-500"
-                  : "text-slate-900"
+          <div className="flex items-center gap-2">
+            <label
+              className={`inline-flex h-10 w-28 shrink-0 items-center gap-1 rounded-lg border px-2 text-sm ${hairlineBorderClass} ${
+                isNightMode ? "bg-[#2C2C2E]" : "bg-white"
               }`}
-            />
-            <span className={`shrink-0 text-[10px] ${mutedTextClass}`}>
-              /kWh
-            </span>
-          </label>
+              title="Electricity Rate (₱ / kWh)"
+            >
+              <span className={`text-xs ${mutedTextClass}`}>₱</span>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                inputMode="decimal"
+                aria-label="Electricity Rate per kWh"
+                value={electricityRateInput}
+                onChange={(event) => {
+                  schedulePersistElectricityRate(event.target.value);
+                }}
+                onBlur={(event) => {
+                  flushPersistElectricityRate(event.target.value);
+                }}
+                placeholder="0"
+                className={`h-full min-w-0 flex-1 bg-transparent text-sm tabular-nums outline-none ${
+                  isNightMode
+                    ? "text-white placeholder-zinc-500"
+                    : "text-slate-900"
+                }`}
+              />
+              <span className={`shrink-0 text-[10px] ${mutedTextClass}`}>
+                /kWh
+              </span>
+            </label>
+
+            <div
+              className={`relative flex h-10 min-w-0 flex-1 flex-col justify-center overflow-hidden rounded-lg border px-3 ${hairlineBorderClass} ${
+                isNightMode ? "bg-[#2C2C2E]" : "bg-white"
+              }`}
+              aria-label={`Monthly progress: ${monthlyPeriodProgress.paidCount} of ${monthlyPeriodProgress.total} occupied units paid`}
+            >
+              <p
+                className={`truncate text-xs font-semibold tabular-nums sm:text-sm ${headingTextClass}`}
+              >
+                <span className="tabular-nums">
+                  {monthlyPeriodProgress.paidCount}/
+                  {monthlyPeriodProgress.total}
+                </span>{" "}
+                Paid
+                <span className={`font-medium ${mutedTextClass}`}> · </span>
+                <span className="tabular-nums">
+                  {peso(monthlyPeriodProgress.collected)}
+                </span>
+              </p>
+              <div
+                className={`absolute inset-x-0 bottom-0 h-[2px] ${
+                  isNightMode ? "bg-zinc-700" : "bg-slate-200"
+                }`}
+              >
+                <motion.div
+                  className={`h-full ${
+                    isNightMode ? "bg-emerald-400" : "bg-emerald-600"
+                  }`}
+                  initial={false}
+                  animate={{
+                    width: `${Math.round(monthlyPeriodProgress.ratio * 100)}%`,
+                  }}
+                  transition={APPLE_FLUID}
+                />
+              </div>
+            </div>
+          </div>
         </section>
 
         <header className="flex flex-col gap-2.5">
@@ -5800,18 +5904,11 @@ export default function Home() {
           ) : activeTab === "expenses" ? (
             <motion.div
               key="tab-expenses"
-              initial={
-                reduceMotion
-                  ? false
-                  : { opacity: 0, y: 6, scale: 0.99 }
-              }
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={
-                reduceMotion
-                  ? undefined
-                  : { opacity: 0, y: -4, scale: 0.99 }
-              }
-              transition={TAB_PANEL_TRANSITION}
+              custom={tabDirection}
+              variants={tabPanelVariants}
+              initial={reduceMotion ? false : "enter"}
+              animate="center"
+              exit={reduceMotion ? undefined : "exit"}
               className="flex flex-col gap-3"
             >
         <section className={`rounded-2xl p-5 sm:p-6 ${cardShellClass}`}>
@@ -5950,18 +6047,11 @@ export default function Home() {
           ) : (
             <motion.div
               key="tab-ledger"
-              initial={
-                reduceMotion
-                  ? false
-                  : { opacity: 0, y: 6, scale: 0.99 }
-              }
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={
-                reduceMotion
-                  ? undefined
-                  : { opacity: 0, y: -4, scale: 0.99 }
-              }
-              transition={TAB_PANEL_TRANSITION}
+              custom={tabDirection}
+              variants={tabPanelVariants}
+              initial={reduceMotion ? false : "enter"}
+              animate="center"
+              exit={reduceMotion ? undefined : "exit"}
               className="flex flex-col gap-3"
             >
         <section className={`rounded-2xl p-4 sm:p-6 ${cardShellClass}`}>
@@ -6325,7 +6415,7 @@ export default function Home() {
         <div
           className={`pointer-events-auto flex items-center gap-1 rounded-full p-1.5 ${
             isNightMode
-              ? "border border-white/15 bg-[#1C1C1E]/60 shadow-[0_16px_40px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.2)] backdrop-blur-2xl backdrop-saturate-150"
+              ? "border border-white/20 bg-[#1C1C1E]/60 shadow-[0_16px_40px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.2)] backdrop-blur-2xl backdrop-saturate-150"
               : "border border-white/80 bg-white/60 shadow-[0_12px_32px_rgba(0,0,0,0.12),inset_0_1px_1px_rgba(255,255,255,0.95)] backdrop-blur-2xl backdrop-saturate-150"
           }`}
         >
@@ -6335,11 +6425,11 @@ export default function Home() {
               <motion.button
                 key={tab.id}
                 type="button"
-                whileTap={{ scale: 0.96 }}
+                whileTap={{ scale: 0.92 }}
                 transition={APPLE_SNAPPY}
                 onClick={() => {
                   triggerHaptic("selection");
-                  setActiveTab(tab.id);
+                  selectDashboardTab(tab.id);
                   window.scrollTo({ top: 0, behavior: "smooth" });
                 }}
                 className={`relative flex flex-col items-center rounded-full px-4 py-1.5 ${
@@ -6359,65 +6449,73 @@ export default function Home() {
                         ? "bg-white/15 shadow-[0_2px_10px_rgba(0,0,0,0.3),inset_0_1px_1px_rgba(255,255,255,0.25)]"
                         : "bg-white/85 shadow-[0_2px_10px_rgba(0,0,0,0.08),inset_0_1px_1px_rgba(255,255,255,1)]"
                     }`}
-                    transition={APPLE_SNAPPY}
+                    transition={LIQUID_GLASS_PILL}
                   />
                 ) : null}
                 <span className="relative z-10 flex flex-col items-center gap-0.5">
-                  {tab.id === "units" ? (
-                    <svg
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      className="h-5 w-5"
-                      aria-hidden="true"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1v-9.5Z"
-                      />
-                    </svg>
-                  ) : tab.id === "ledger" ? (
-                    <svg
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      className="h-5 w-5"
-                      aria-hidden="true"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M7 4h10a2 2 0 0 1 2 2v14l-3-2-3 2-3-2-3 2V6a2 2 0 0 1 2-2Z"
-                      />
-                      <path
-                        strokeLinecap="round"
-                        d="M9 9h6M9 13h6"
-                      />
-                    </svg>
-                  ) : (
-                    <svg
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      className="h-5 w-5"
-                      aria-hidden="true"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M6 7h12v13H6V7Z"
-                      />
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M9 7V5a3 3 0 0 1 6 0v2M9 12h6M9 16h4"
-                      />
-                    </svg>
-                  )}
+                  <motion.div
+                    animate={{
+                      scale: selected ? 1.12 : 1,
+                      y: selected ? -1.5 : 0,
+                    }}
+                    transition={APPLE_SNAPPY}
+                  >
+                    {tab.id === "units" ? (
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        className="h-5 w-5"
+                        aria-hidden="true"
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1v-9.5Z"
+                        />
+                      </svg>
+                    ) : tab.id === "ledger" ? (
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        className="h-5 w-5"
+                        aria-hidden="true"
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M7 4h10a2 2 0 0 1 2 2v14l-3-2-3 2-3-2-3 2V6a2 2 0 0 1 2-2Z"
+                        />
+                        <path
+                          strokeLinecap="round"
+                          d="M9 9h6M9 13h6"
+                        />
+                      </svg>
+                    ) : (
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        className="h-5 w-5"
+                        aria-hidden="true"
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M6 7h12v13H6V7Z"
+                        />
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M9 7V5a3 3 0 0 1 6 0v2M9 12h6M9 16h4"
+                        />
+                      </svg>
+                    )}
+                  </motion.div>
                   <span className="text-[10px] font-medium leading-none">
                     {tab.label}
                   </span>
@@ -6427,67 +6525,88 @@ export default function Home() {
           })}
         </div>
 
-        <motion.button
-          type="button"
-          whileTap={{ scale: 0.9 }}
-          transition={APPLE_SNAPPY}
-          disabled={scanningReceipt}
-          aria-label={
-            scanningReceipt ? "Scanning receipts…" : "Scan Receipts"
-          }
-          onClick={() => {
-            unlockAudio(audioCtxRef);
-            triggerHaptic("medium");
-            setActiveTab("units");
-            window.scrollTo({ top: 0, behavior: "smooth" });
-            window.requestAnimationFrame(() => {
-              scanFileInputRef.current?.click();
-            });
-          }}
-          className={`pointer-events-auto flex h-14 w-14 shrink-0 items-center justify-center rounded-full disabled:opacity-60 ${
-            isNightMode
-              ? "border border-white/15 bg-[#1C1C1E]/60 shadow-[0_16px_40px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.2)] backdrop-blur-2xl backdrop-saturate-150"
-              : "border border-white/80 bg-white/60 shadow-[0_12px_32px_rgba(0,0,0,0.12),inset_0_1px_1px_rgba(255,255,255,0.95)] backdrop-blur-2xl backdrop-saturate-150"
-          }`}
-        >
+        <div className="relative shrink-0">
           {scanningReceipt ? (
-            <motion.svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              className={`h-6 w-6 ${headingTextClass}`}
-              animate={{ rotate: 360 }}
+            <motion.span
+              aria-hidden="true"
+              className={`pointer-events-none absolute -inset-1 rounded-full ${
+                isNightMode
+                  ? "bg-emerald-400/25"
+                  : "bg-emerald-500/20"
+              }`}
+              animate={{
+                opacity: [0.35, 0.75, 0.35],
+                scale: [1, 1.08, 1],
+              }}
               transition={{
-                duration: 0.9,
-                ease: "linear",
+                duration: 1.4,
+                ease: "easeInOut",
                 repeat: Number.POSITIVE_INFINITY,
               }}
-              aria-hidden="true"
-            >
-              <path
-                strokeLinecap="round"
-                d="M12 3a9 9 0 1 1-9 9"
-              />
-            </motion.svg>
-          ) : (
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              className={`h-6 w-6 ${headingTextClass}`}
-              aria-hidden="true"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"
-              />
-              <rect x="8" y="8" width="8" height="8" rx="1.5" />
-            </svg>
-          )}
-        </motion.button>
+            />
+          ) : null}
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.86, rotate: -8 }}
+            transition={APPLE_SNAPPY}
+            disabled={scanningReceipt}
+            aria-label={
+              scanningReceipt ? "Scanning receipts…" : "Scan Receipts"
+            }
+            onClick={() => {
+              unlockAudio(audioCtxRef);
+              triggerHaptic("medium");
+              selectDashboardTab("units");
+              window.scrollTo({ top: 0, behavior: "smooth" });
+              window.requestAnimationFrame(() => {
+                scanFileInputRef.current?.click();
+              });
+            }}
+            className={`pointer-events-auto relative z-10 flex h-14 w-14 items-center justify-center rounded-full disabled:opacity-60 ${
+              isNightMode
+                ? "border border-white/20 bg-[#1C1C1E]/60 shadow-[0_16px_40px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.2)] backdrop-blur-2xl backdrop-saturate-150"
+                : "border border-white/80 bg-white/60 shadow-[0_12px_32px_rgba(0,0,0,0.12),inset_0_1px_1px_rgba(255,255,255,0.95)] backdrop-blur-2xl backdrop-saturate-150"
+            }`}
+          >
+            {scanningReceipt ? (
+              <motion.svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                className={`h-6 w-6 ${headingTextClass}`}
+                animate={{ rotate: 360 }}
+                transition={{
+                  duration: 0.9,
+                  ease: "linear",
+                  repeat: Number.POSITIVE_INFINITY,
+                }}
+                aria-hidden="true"
+              >
+                <path
+                  strokeLinecap="round"
+                  d="M12 3a9 9 0 1 1-9 9"
+                />
+              </motion.svg>
+            ) : (
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                className={`h-6 w-6 ${headingTextClass}`}
+                aria-hidden="true"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"
+                />
+                <rect x="8" y="8" width="8" height="8" rx="1.5" />
+              </svg>
+            )}
+          </motion.button>
+        </div>
       </nav>
 
       <AnimatePresence>
