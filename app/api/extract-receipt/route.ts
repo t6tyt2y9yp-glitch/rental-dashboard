@@ -1,6 +1,8 @@
 import { GoogleGenAI } from "@google/genai";
 
-const MODEL = "gemini-4-hydrogen";
+const PRIMARY_MODEL = "gemini-3.6-flash";
+/** Lighter fallback when the primary model stays overloaded / unavailable. */
+const FALLBACK_MODEL = "gemini-3.5-flash-lite";
 const MAX_GEMINI_ATTEMPTS = 3;
 
 const SYSTEM_INSTRUCTION = `Analyze this handwritten rental receipt or notebook ledger page.
@@ -42,7 +44,7 @@ const ALLOWED_MIME_TYPES = new Set([
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
 const EXTERNAL_OVERLOAD_MESSAGE =
-  "Gemini server is overloaded right now—tap Retry.";
+  "AI scanner service error—please retry or check the API model.";
 
 function jsonError(
   errorType: ReceiptErrorType,
@@ -50,6 +52,39 @@ function jsonError(
   status: number,
 ) {
   return Response.json({ errorType, message, error: message }, { status });
+}
+
+function getGeminiErrorStatus(error: unknown) {
+  if (!error || typeof error !== "object") {
+    return NaN;
+  }
+  if ("status" in error) {
+    const status = Number((error as { status?: unknown }).status);
+    if (Number.isFinite(status)) {
+      return status;
+    }
+  }
+  if ("code" in error) {
+    const code = Number((error as { code?: unknown }).code);
+    if (Number.isFinite(code)) {
+      return code;
+    }
+  }
+  return NaN;
+}
+
+function getGeminiErrorText(error: unknown) {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (typeof error === "string") {
+    return error;
+  }
+  try {
+    return JSON.stringify(error ?? "");
+  } catch {
+    return "Receipt extraction failed.";
+  }
 }
 
 function sleep(ms: number) {
@@ -204,26 +239,87 @@ function publicErrorMessage(error: unknown, apiKey: string) {
 }
 
 function isExternalOverloadError(error: unknown) {
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof error === "string"
-        ? error
-        : JSON.stringify(error ?? "");
-  const status =
-    error && typeof error === "object" && "status" in error
-      ? Number((error as { status?: unknown }).status)
-      : error && typeof error === "object" && "code" in error
-        ? Number((error as { code?: unknown }).code)
-        : NaN;
-
-  if ([429, 500, 502, 503, 504].includes(status)) {
+  const status = getGeminiErrorStatus(error);
+  // Gemini HTTP / API failures are always server/external — never IMAGE_ERROR.
+  if ([400, 401, 403, 404, 429, 500, 502, 503, 504].includes(status)) {
     return true;
   }
 
-  return /503|429|500|502|504|UNAVAILABLE|RESOURCE_EXHAUSTED|rate.?limit|timeout|timed out|ECONNRESET|ENOTFOUND|fetch failed|network|overloaded|quota/i.test(
+  const message = getGeminiErrorText(error);
+  return /404|NOT_FOUND|400|401|403|INVALID_ARGUMENT|PERMISSION|UNAUTHENTICATED|503|429|500|502|504|UNAVAILABLE|RESOURCE_EXHAUSTED|rate.?limit|timeout|timed out|ECONNRESET|ENOTFOUND|fetch failed|network|overloaded|quota|model/i.test(
     message,
   );
+}
+
+/** 404/auth/bad-request will not recover on the same model — skip primary retries. */
+function shouldRetryPrimaryModel(error: unknown) {
+  const status = getGeminiErrorStatus(error);
+  if ([400, 401, 403, 404].includes(status)) {
+    return false;
+  }
+  const message = getGeminiErrorText(error);
+  if (/404|NOT_FOUND|INVALID_ARGUMENT|PERMISSION_DENIED|UNAUTHENTICATED/i.test(message)) {
+    return false;
+  }
+  return isExternalOverloadError(error);
+}
+
+const RECEIPT_RESPONSE_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "unit",
+    "current_kwh",
+    "payment_date",
+    "rent_paid",
+    "electricity_paid",
+    "billing_period",
+    "total_paid",
+  ],
+  properties: {
+    unit: { type: "string" },
+    current_kwh: {
+      anyOf: [{ type: "number" }, { type: "null" }],
+    },
+    payment_date: {
+      anyOf: [{ type: "string" }, { type: "null" }],
+    },
+    rent_paid: {
+      anyOf: [{ type: "number" }, { type: "null" }],
+    },
+    electricity_paid: {
+      anyOf: [{ type: "number" }, { type: "null" }],
+    },
+    billing_period: {
+      anyOf: [{ type: "string" }, { type: "null" }],
+    },
+    total_paid: {
+      anyOf: [{ type: "number" }, { type: "null" }],
+    },
+  },
+} as const;
+
+async function generateReceiptOnce(
+  ai: GoogleGenAI,
+  image: { data: string; mimeType: string },
+  model: string,
+) {
+  return ai.models.generateContent({
+    model,
+    contents: [
+      {
+        inlineData: {
+          mimeType: image.mimeType,
+          data: image.data,
+        },
+      },
+    ],
+    config: {
+      systemInstruction: SYSTEM_INSTRUCTION,
+      responseMimeType: "application/json",
+      responseJsonSchema: RECEIPT_RESPONSE_SCHEMA,
+    },
+  });
 }
 
 async function generateReceiptWithRetry(
@@ -231,69 +327,36 @@ async function generateReceiptWithRetry(
   image: { data: string; mimeType: string },
 ) {
   let lastError: unknown;
+  let primaryOverload = false;
 
   for (let attempt = 0; attempt < MAX_GEMINI_ATTEMPTS; attempt += 1) {
     try {
-      const response = await ai.models.generateContent({
-        model: MODEL,
-        contents: [
-          {
-            inlineData: {
-              mimeType: image.mimeType,
-              data: image.data,
-            },
-          },
-        ],
-        config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          responseMimeType: "application/json",
-          responseJsonSchema: {
-            type: "object",
-            additionalProperties: false,
-            required: [
-              "unit",
-              "current_kwh",
-              "payment_date",
-              "rent_paid",
-              "electricity_paid",
-              "billing_period",
-              "total_paid",
-            ],
-            properties: {
-              unit: { type: "string" },
-              current_kwh: {
-                anyOf: [{ type: "number" }, { type: "null" }],
-              },
-              payment_date: {
-                anyOf: [{ type: "string" }, { type: "null" }],
-              },
-              rent_paid: {
-                anyOf: [{ type: "number" }, { type: "null" }],
-              },
-              electricity_paid: {
-                anyOf: [{ type: "number" }, { type: "null" }],
-              },
-              billing_period: {
-                anyOf: [{ type: "string" }, { type: "null" }],
-              },
-              total_paid: {
-                anyOf: [{ type: "number" }, { type: "null" }],
-              },
-            },
-          },
-        },
-      });
-
-      return response;
+      return await generateReceiptOnce(ai, image, PRIMARY_MODEL);
     } catch (error) {
       lastError = error;
-      const retryable = isExternalOverloadError(error);
-      const isLastAttempt = attempt >= MAX_GEMINI_ATTEMPTS - 1;
-      if (!retryable || isLastAttempt) {
+      if (!isExternalOverloadError(error)) {
         throw error;
       }
-      const delayMs = 1000 * 2 ** attempt;
+      primaryOverload = true;
+      const isLastAttempt = attempt >= MAX_GEMINI_ATTEMPTS - 1;
+      if (!shouldRetryPrimaryModel(error) || isLastAttempt) {
+        break;
+      }
+      // 2s → 4s → 8s exponential backoff on 503 / 429.
+      const delayMs = 2000 * 2 ** attempt;
       await sleep(delayMs);
+    }
+  }
+
+  if (primaryOverload) {
+    try {
+      // Fallback uses default model parameters (no temperature / topP / topK).
+      return await generateReceiptOnce(ai, image, FALLBACK_MODEL);
+    } catch (fallbackError) {
+      lastError = fallbackError;
+      if (!isExternalOverloadError(fallbackError)) {
+        throw fallbackError;
+      }
     }
   }
 
@@ -343,14 +406,16 @@ export async function POST(request: Request) {
       return jsonError("IMAGE_ERROR", message, 422);
     }
   } catch (error) {
+    // Gemini SDK / HTTP failures stay EXTERNAL_OVERLOAD with a clean message —
+    // never forward raw JSON or model IDs to the UI as IMAGE_ERROR.
     if (isExternalOverloadError(error)) {
       return jsonError("EXTERNAL_OVERLOAD", EXTERNAL_OVERLOAD_MESSAGE, 503);
     }
 
-    return jsonError(
-      "IMAGE_ERROR",
+    console.error(
+      "Receipt extraction failed:",
       publicErrorMessage(error, apiKey),
-      502,
     );
+    return jsonError("EXTERNAL_OVERLOAD", EXTERNAL_OVERLOAD_MESSAGE, 502);
   }
 }

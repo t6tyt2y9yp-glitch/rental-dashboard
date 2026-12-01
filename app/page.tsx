@@ -1777,7 +1777,8 @@ function compressReceiptImage(file: File) {
 
       context.drawImage(image, 0, 0, width, height);
       URL.revokeObjectURL(objectUrl);
-      resolve(canvas.toDataURL("image/jpeg", 0.6));
+      // 1200px max width + 0.75 JPEG keeps handwriting crisp while shrinking uploads.
+      resolve(canvas.toDataURL("image/jpeg", 0.75));
     };
 
     image.onerror = () => {
@@ -1818,6 +1819,33 @@ async function uploadReceiptImage(unitId: string, dataUrl: string) {
   }
 
   return supabase.storage.from("receipts").getPublicUrl(path).data.publicUrl;
+}
+
+const RECEIPTS_BUCKET = "receipts";
+
+/** Extract the object path inside the `receipts` bucket from a public URL. */
+function receiptUrlToStoragePath(url: string): string | null {
+  const trimmed = url.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const markers = [
+    `/storage/v1/object/public/${RECEIPTS_BUCKET}/`,
+    `/storage/v1/object/sign/${RECEIPTS_BUCKET}/`,
+    `/${RECEIPTS_BUCKET}/`,
+  ];
+
+  for (const marker of markers) {
+    const index = trimmed.indexOf(marker);
+    if (index >= 0) {
+      const raw = trimmed.slice(index + marker.length).split("?")[0] ?? "";
+      const path = decodeURIComponent(raw).replace(/^\/+/, "");
+      return path || null;
+    }
+  }
+
+  return null;
 }
 
 export default function Home() {
@@ -1939,6 +1967,11 @@ export default function Home() {
   const [deletingPaymentId, setDeletingPaymentId] = useState<string | null>(null);
   const [pendingPaidUnitId, setPendingPaidUnitId] = useState<string | null>(null);
   const [confirmingPaid, setConfirmingPaid] = useState(false);
+  const [deletePeriodFilesOpen, setDeletePeriodFilesOpen] = useState(false);
+  const [deletePeriodTarget, setDeletePeriodTarget] = useState("");
+  const [deletePeriodPassword, setDeletePeriodPassword] = useState("");
+  const [deletePeriodError, setDeletePeriodError] = useState<string | null>(null);
+  const [deletingPeriodFiles, setDeletingPeriodFiles] = useState(false);
 
   const isAdmin = isAdminEmail(user?.email);
   const roleLabel = isAdmin ? "Admin" : "Staff";
@@ -2400,6 +2433,47 @@ export default function Home() {
     });
   }, [ledger, ledgerMonth, ledgerSearch]);
 
+  /** Billing periods that currently have at least one saved receipt image. */
+  const periodsWithReceiptFiles = useMemo(() => {
+    const counts = new Map<string, number>();
+    const seenUrls = new Set<string>();
+
+    const addUrl = (period: string, url: string | null | undefined) => {
+      const trimmedPeriod = period.trim();
+      const trimmedUrl = url?.trim() ?? "";
+      if (!trimmedPeriod || !trimmedUrl) {
+        return;
+      }
+      const dedupeKey = `${trimmedPeriod}::${trimmedUrl}`;
+      if (seenUrls.has(dedupeKey)) {
+        return;
+      }
+      seenUrls.add(dedupeKey);
+      counts.set(trimmedPeriod, (counts.get(trimmedPeriod) ?? 0) + 1);
+    };
+
+    for (const entry of ledger) {
+      addUrl(entry.billingPeriod ?? "", entry.receiptUrl);
+    }
+    for (const unit of units) {
+      addUrl(unit.billingPeriod, unit.receiptUrl);
+    }
+
+    return [...counts.entries()]
+      .map(([period, count]) => ({ period, count }))
+      .sort((a, b) => b.period.localeCompare(a.period));
+  }, [ledger, units]);
+
+  const deletePeriodFileCount = useMemo(() => {
+    const period = deletePeriodTarget.trim();
+    if (!period) {
+      return 0;
+    }
+    return (
+      periodsWithReceiptFiles.find((row) => row.period === period)?.count ?? 0
+    );
+  }, [deletePeriodTarget, periodsWithReceiptFiles]);
+
   async function writeElectricityRateToUnits(rate: number | null) {
     if (!supabase) {
       return;
@@ -2730,6 +2804,7 @@ export default function Home() {
   }
 
   async function applyBillingPeriodLabelOnly(nextPeriod: string) {
+    // Label-only step (prev / unchecked next): never touch Storage or Payments.
     const updated = unitsRef.current.map((unit) => ({
       ...unit,
       billingPeriod: nextPeriod,
@@ -2760,6 +2835,10 @@ export default function Home() {
   }
 
   async function applyBillingPeriodRollover(nextPeriod: string) {
+    // Start New Month / auto 10th-of-month rollover:
+    // - NEVER call supabase.storage.from(...).remove(...)
+    // - NEVER delete or alter historical Payments rows
+    // Only clear active Units draft fields so ledger receipt photos stay intact.
     const before = unitsRef.current;
     await clearElectricityRateEverywhere();
 
@@ -2813,6 +2892,7 @@ export default function Home() {
           rent_paid: null,
           electricity_paid: null,
           total_paid: null,
+          // Clear active draft receipt only — Payments.receipt_url is untouched.
           receipt_url: null,
           billing_period: nextPeriod,
         };
@@ -3677,17 +3757,22 @@ export default function Home() {
         record.errorType === "EXTERNAL_OVERLOAD" ||
         record.errorType === "IMAGE_ERROR"
           ? record.errorType
-          : /503|429|500|overloaded|unavailable|rate.?limit|timeout|network/i.test(
+          : /404|NOT_FOUND|400|401|403|503|429|500|overloaded|unavailable|rate.?limit|timeout|network|AI scanner service error/i.test(
                 message,
               )
             ? "EXTERNAL_OVERLOAD"
             : "IMAGE_ERROR";
-      return { errorType, message };
+      const cleanMessage =
+        errorType === "EXTERNAL_OVERLOAD" &&
+        (/[{[]/.test(message) || /NOT_FOUND|INVALID_ARGUMENT/i.test(message))
+          ? "AI scanner service error—please retry or check the API model."
+          : message;
+      return { errorType, message: cleanMessage };
     }
 
     return {
       errorType: "EXTERNAL_OVERLOAD",
-      message: "Gemini server is overloaded right now—tap Retry.",
+      message: "AI scanner service error—please retry or check the API model.",
     };
   }
 
@@ -3712,7 +3797,7 @@ export default function Home() {
         failed: {
           fileName: file.name,
           reason: formatAlert(
-            "Gemini server is overloaded right now—tap Retry.",
+            "AI scanner service error—please retry or check the API model.",
           ),
           errorType: "EXTERNAL_OVERLOAD",
           file,
@@ -3848,72 +3933,56 @@ export default function Home() {
     }
     setBatchProgress({ current: 0, total: files.length });
 
-    const matchedUnits: BatchMatchedUnit[] = [];
-    const failedItems: BatchFailedItem[] = [];
-    const matchedIds = new Set<string>(
-      mergeResults ? batchMatched.map((unit) => unit.unitId) : [],
-    );
-    let completed = 0;
-    const chunkSize = 2;
-    const chunkDelayMs = 300;
+    const matchedUnits: BatchMatchedUnit[] = mergeResults
+      ? [...batchMatched]
+      : [];
+    const failedItems: BatchFailedItem[] = mergeResults
+      ? batchFailed.filter((item) => item.errorType !== "EXTERNAL_OVERLOAD")
+      : [];
+    const matchedIds = new Set<string>(matchedUnits.map((unit) => unit.unitId));
+    // Strict sequential queue — concurrency 1 — to avoid Gemini burst/RPM spikes.
+    const interImageDelayMs = 1500;
 
-    for (let offset = 0; offset < files.length; offset += chunkSize) {
-      const chunk = files.slice(offset, offset + chunkSize);
-      await Promise.all(
-        chunk.map(async (file) => {
-          try {
-            const result = await processReceiptFile(file);
-            if (result.matched && !matchedIds.has(result.matched.unitId)) {
-              matchedIds.add(result.matched.unitId);
-              matchedUnits.push(result.matched);
-            }
-            if (result.failed) {
-              failedItems.push(result.failed);
-            }
-          } catch (error) {
-            failedItems.push({
-              fileName: file.name,
+    function publishBatchProgress() {
+      matchedUnits.sort((a, b) =>
+        a.label.localeCompare(b.label, undefined, { numeric: true }),
+      );
+      setBatchMatched([...matchedUnits]);
+      setBatchFailed([...failedItems]);
+    }
+
+    for (let index = 0; index < files.length; index += 1) {
+      const file = files[index];
+      setBatchProgress({ current: index + 1, total: files.length });
+
+      try {
+        const result = await processReceiptFile(file);
+        if (result.matched && !matchedIds.has(result.matched.unitId)) {
+          matchedIds.add(result.matched.unitId);
+          matchedUnits.push(result.matched);
+        }
+        if (result.failed) {
+          failedItems.push(result.failed);
+        }
+      } catch (error) {
+        failedItems.push({
+          fileName: file.name,
               reason: formatAlert(
                 error instanceof Error
                   ? error.message
-                  : "Gemini server is overloaded right now—tap Retry.",
+                  : "AI scanner service error—please retry or check the API model.",
               ),
               errorType: "EXTERNAL_OVERLOAD",
               file,
             });
-          } finally {
-            completed += 1;
-            setBatchProgress({ current: completed, total: files.length });
-          }
-        }),
-      );
-
-      if (offset + chunkSize < files.length) {
-        await new Promise((resolve) => setTimeout(resolve, chunkDelayMs));
       }
-    }
 
-    matchedUnits.sort((a, b) =>
-      a.label.localeCompare(b.label, undefined, { numeric: true }),
-    );
+      // Persist partial matches/failures immediately so later overloads don't wipe progress.
+      publishBatchProgress();
 
-    if (mergeResults) {
-      setBatchMatched((current) => {
-        const byId = new Map(current.map((unit) => [unit.unitId, unit]));
-        for (const unit of matchedUnits) {
-          byId.set(unit.unitId, unit);
-        }
-        return [...byId.values()].sort((a, b) =>
-          a.label.localeCompare(b.label, undefined, { numeric: true }),
-        );
-      });
-      setBatchFailed((current) => [
-        ...current.filter((item) => item.errorType !== "EXTERNAL_OVERLOAD"),
-        ...failedItems,
-      ]);
-    } else {
-      setBatchMatched(matchedUnits);
-      setBatchFailed(failedItems);
+      if (index < files.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, interImageDelayMs));
+      }
     }
 
     setBatchProgress(null);
@@ -4237,6 +4306,203 @@ export default function Home() {
     }
 
     setDeletingPaymentId(null);
+  }
+
+  function openDeletePeriodFilesModal() {
+    if (!isAdmin) {
+      return;
+    }
+
+    unlockAudio(audioCtxRef);
+    triggerHaptic("warning");
+    playAppleErrorSfx(audioCtxRef, { haptic: false });
+
+    let defaultPeriod = "";
+    if (ledgerMonth) {
+      const fromFilter = ledger.find(
+        (entry) =>
+          paymentMonthKey(entry.datePaid) === ledgerMonth &&
+          entry.billingPeriod?.trim() &&
+          entry.receiptUrl?.trim(),
+      );
+      defaultPeriod = fromFilter?.billingPeriod?.trim() ?? "";
+      if (!defaultPeriod) {
+        const anyInMonth = ledger.find(
+          (entry) =>
+            paymentMonthKey(entry.datePaid) === ledgerMonth &&
+            entry.billingPeriod?.trim(),
+        );
+        defaultPeriod = anyInMonth?.billingPeriod?.trim() ?? "";
+      }
+    }
+
+    const periodOptions = periodsWithReceiptFiles.map((row) => row.period);
+    if (periodOptions.length === 0) {
+      defaultPeriod = "";
+    } else if (!defaultPeriod || !periodOptions.includes(defaultPeriod)) {
+      defaultPeriod = periodOptions.includes(activeBillingPeriod)
+        ? activeBillingPeriod
+        : (periodOptions[0] ?? "");
+    }
+
+    setDeletePeriodTarget(defaultPeriod);
+    setDeletePeriodPassword("");
+    setDeletePeriodError(null);
+    setDeletePeriodFilesOpen(true);
+  }
+
+  async function confirmDeletePeriodFiles() {
+    if (!isAdmin) {
+      return;
+    }
+    if (!supabase) {
+      setDeletePeriodError(formatAlert("Supabase is not configured."));
+      return;
+    }
+
+    const selectedPeriod = deletePeriodTarget.trim();
+    const password = deletePeriodPassword;
+    const currentUserEmail = user?.email?.trim() ?? "";
+
+    if (!selectedPeriod) {
+      setDeletePeriodError(formatAlert("Select a billing period."));
+      return;
+    }
+    if (!password) {
+      return;
+    }
+    if (!currentUserEmail) {
+      setDeletePeriodError(formatAlert("No signed-in Admin account found."));
+      return;
+    }
+
+    setDeletingPeriodFiles(true);
+    setDeletePeriodError(null);
+
+    const { error: authError } = await supabase.auth.signInWithPassword({
+      email: currentUserEmail,
+      password,
+    });
+
+    if (authError) {
+      setDeletingPeriodFiles(false);
+      playAppleErrorSfx(audioCtxRef, { haptic: false });
+      triggerHaptic("error");
+      setDeletePeriodError(formatAlert("Incorrect Admin password"));
+      return;
+    }
+
+    try {
+      const paymentTargets = ledger.filter(
+        (entry) =>
+          (entry.billingPeriod?.trim() ?? "") === selectedPeriod &&
+          Boolean(entry.receiptUrl?.trim()),
+      );
+      const unitTargets =
+        selectedPeriod === activeBillingPeriod.trim()
+          ? unitsRef.current.filter((unit) => Boolean(unit.receiptUrl?.trim()))
+          : [];
+
+      const urlSet = new Set<string>();
+      for (const entry of paymentTargets) {
+        if (entry.receiptUrl?.trim()) {
+          urlSet.add(entry.receiptUrl.trim());
+        }
+      }
+      for (const unit of unitTargets) {
+        if (unit.receiptUrl?.trim()) {
+          urlSet.add(unit.receiptUrl.trim());
+        }
+      }
+
+      const filePaths = [...urlSet]
+        .map((url) => receiptUrlToStoragePath(url))
+        .filter((path): path is string => Boolean(path));
+
+      if (filePaths.length > 0) {
+        const { error: storageError } = await supabase.storage
+          .from(RECEIPTS_BUCKET)
+          .remove(filePaths);
+        if (storageError) {
+          setDeletingPeriodFiles(false);
+          announceWarning();
+          setDeletePeriodError(formatAlert(storageError.message));
+          return;
+        }
+      }
+
+      const paymentIds = paymentTargets.map((entry) => entry.id);
+      if (paymentIds.length > 0) {
+        const { error: paymentUpdateError } = await supabase
+          .from("Payments")
+          .update({ receipt_url: null })
+          .in("id", paymentIds);
+        if (paymentUpdateError) {
+          setDeletingPeriodFiles(false);
+          announceWarning();
+          setDeletePeriodError(formatAlert(paymentUpdateError.message));
+          return;
+        }
+      }
+
+      const unitIds = unitTargets.map((unit) => unit.id);
+      if (unitIds.length > 0) {
+        const { error: unitUpdateError } = await supabase
+          .from("Units")
+          .update({ receipt_url: null })
+          .in("id", unitIds);
+        if (unitUpdateError) {
+          setDeletingPeriodFiles(false);
+          announceWarning();
+          setDeletePeriodError(formatAlert(unitUpdateError.message));
+          return;
+        }
+      }
+
+      if (paymentIds.length > 0) {
+        const clearedIds = new Set(paymentIds);
+        setLedger((current) =>
+          current.map((entry) =>
+            clearedIds.has(entry.id) ? { ...entry, receiptUrl: null } : entry,
+          ),
+        );
+      }
+
+      if (unitIds.length > 0) {
+        const clearedUnitIds = new Set(unitIds);
+        setUnits((current) => {
+          const next = current.map((unit) =>
+            clearedUnitIds.has(unit.id)
+              ? {
+                  ...unit,
+                  receiptUrl: null,
+                  scannedBillingPeriod: null,
+                }
+              : unit,
+          );
+          unitsRef.current = next;
+          return next;
+        });
+      }
+
+      setDeletePeriodPassword("");
+      setDeletePeriodError(null);
+      setDeletePeriodFilesOpen(false);
+      announceSuccess(
+        `Deleted ${filePaths.length} receipt file${
+          filePaths.length === 1 ? "" : "s"
+        } for ${selectedPeriod}.`,
+      );
+    } catch (error) {
+      announceWarning();
+      setDeletePeriodError(
+        formatAlert(
+          error instanceof Error ? error.message : "Failed to delete period files.",
+        ),
+      );
+    } finally {
+      setDeletingPeriodFiles(false);
+    }
   }
 
   async function openPaymentHistory(unit: DashboardUnit) {
@@ -5202,22 +5468,35 @@ export default function Home() {
         </section>
 
         <section className={`rounded-2xl p-4 sm:p-6 ${cardShellClass}`}>
-          <div>
-            <h2
-              className={`text-xl font-semibold tracking-tight ${
-                isNightMode ? "text-white" : "text-slate-900"
-              }`}
-            >
-              Payment Ledger
-            </h2>
-            <p
-              className={`mt-1 text-sm ${
-                isNightMode ? "text-zinc-400" : "text-slate-500"
-              }`}
-            >
-              All payments are listed below. Use search or month to narrow the
-              list.
-            </p>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div>
+              <h2
+                className={`text-xl font-semibold tracking-tight ${
+                  isNightMode ? "text-white" : "text-slate-900"
+                }`}
+              >
+                Payment Ledger
+              </h2>
+              <p
+                className={`mt-1 text-sm ${
+                  isNightMode ? "text-zinc-400" : "text-slate-500"
+                }`}
+              >
+                All payments are listed below. Use search or month to narrow the
+                list.
+              </p>
+            </div>
+            {isAdmin ? (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.96 }}
+                transition={APPLE_SNAPPY}
+                onClick={openDeletePeriodFilesModal}
+                className={`${dangerButtonClass} shrink-0 text-xs sm:mt-0.5`}
+              >
+                Delete Period Files
+              </motion.button>
+            ) : null}
           </div>
 
           <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_12rem_auto] sm:items-end">
@@ -5912,6 +6191,154 @@ export default function Home() {
           </motion.div>
         ) : null}
       </AnimatePresence>
+      <AnimatePresence>
+        {deletePeriodFilesOpen ? (
+          <AppleModalBackdrop
+            isNightMode={isNightMode}
+            key="delete-period-files-modal"
+            onDismiss={
+              deletingPeriodFiles
+                ? undefined
+                : () => {
+                    setDeletePeriodFilesOpen(false);
+                    setDeletePeriodPassword("");
+                    setDeletePeriodError(null);
+                  }
+            }
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="delete-period-files-title"
+              className={`w-full ${modalPanelClass} ${
+                isNightMode ? "border-red-900" : "border-rose-200/80"
+              }`}
+            >
+              <h2
+                id="delete-period-files-title"
+                className={`text-xl font-semibold tracking-tight ${headingTextClass}`}
+              >
+                Delete Period Files
+              </h2>
+              <p className={`mt-1 text-sm ${mutedTextClass}`}>
+                Admin-only. Receipt photos are removed from storage permanently.
+              </p>
+
+              <label
+                className={`mt-5 flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}
+              >
+                Billing Period
+                <select
+                  value={deletePeriodTarget}
+                  disabled={deletingPeriodFiles}
+                  onChange={(event) => {
+                    setDeletePeriodTarget(event.target.value);
+                    setDeletePeriodError(null);
+                  }}
+                  className={fieldClass}
+                >
+                  {periodsWithReceiptFiles.length === 0 ? (
+                    <option value="">No periods with receipt files</option>
+                  ) : (
+                    periodsWithReceiptFiles.map((row) => (
+                      <option key={row.period} value={row.period}>
+                        {row.period} ({row.count} file
+                        {row.count === 1 ? "" : "s"})
+                      </option>
+                    ))
+                  )}
+                </select>
+              </label>
+
+              <p
+                className={`mt-3 text-sm font-medium ${
+                  isNightMode ? "text-red-300" : "text-rose-800"
+                }`}
+              >
+                {deletePeriodFileCount} receipt file
+                {deletePeriodFileCount === 1 ? "" : "s"} will be deleted for{" "}
+                {deletePeriodTarget.trim() || "—"}.
+              </p>
+
+              <p
+                className={`mt-3 rounded-xl px-3 py-3 text-sm ${
+                  isNightMode
+                    ? "bg-red-950/50 text-red-200 ring-1 ring-red-900"
+                    : "bg-rose-50 text-rose-900 ring-1 ring-rose-200"
+                }`}
+              >
+                This permanently deletes all receipt image files for{" "}
+                <span className="font-semibold">
+                  {deletePeriodTarget.trim() || "—"}
+                </span>{" "}
+                from storage. Payment numbers stay in the ledger, but the photos
+                cannot be recovered.
+              </p>
+
+              <label
+                className={`mt-4 flex flex-col gap-1.5 text-sm font-medium ${labelTextClass}`}
+              >
+                Admin Password
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  value={deletePeriodPassword}
+                  disabled={deletingPeriodFiles}
+                  placeholder="Enter your Admin password"
+                  onChange={(event) => {
+                    setDeletePeriodPassword(event.target.value);
+                    setDeletePeriodError(null);
+                  }}
+                  className={fieldClass}
+                />
+              </label>
+
+              {deletePeriodError ? (
+                <p className={`mt-3 ${errorBannerClass}`}>{deletePeriodError}</p>
+              ) : null}
+
+              <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-end">
+                <motion.button
+                  type="button"
+                  disabled={deletingPeriodFiles}
+                  whileTap={{ scale: 0.96 }}
+                  transition={APPLE_SNAPPY}
+                  onClick={() => {
+                    triggerHaptic("light");
+                    setDeletePeriodFilesOpen(false);
+                    setDeletePeriodPassword("");
+                    setDeletePeriodError(null);
+                  }}
+                  className={secondaryButtonClass}
+                >
+                  Cancel
+                </motion.button>
+                <motion.button
+                  type="button"
+                  disabled={
+                    deletingPeriodFiles ||
+                    !deletePeriodPassword ||
+                    !deletePeriodTarget.trim() ||
+                    deletePeriodFileCount === 0
+                  }
+                  whileTap={{ scale: 0.96 }}
+                  transition={APPLE_SNAPPY}
+                  onClick={() => {
+                    triggerHaptic("warning");
+                    void confirmDeletePeriodFiles();
+                  }}
+                  className={`${dangerButtonClass} disabled:cursor-not-allowed disabled:opacity-50`}
+                >
+                  {deletingPeriodFiles
+                    ? "Deleting…"
+                    : "Permanently Delete Files"}
+                </motion.button>
+              </div>
+            </div>
+          </AppleModalBackdrop>
+        ) : null}
+      </AnimatePresence>
+
       <AnimatePresence>
         {pendingPeriodChange ? (
           <AppleModalBackdrop
