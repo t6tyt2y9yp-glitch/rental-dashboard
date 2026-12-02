@@ -25,6 +25,9 @@ import {
   useMotionValue,
   useReducedMotion,
   useSpring,
+  useTransform,
+  useVelocity,
+  type PanInfo,
   type Transition,
 } from "framer-motion";
 
@@ -54,13 +57,21 @@ const APPLE_MODAL = {
   mass: 0.95,
 } as const satisfies Transition;
 
-/** Directional tab panel enter spring. */
-const TAB_ENTER_SPRING = {
-  type: "spring",
-  stiffness: 300,
-  damping: 28,
-  mass: 0.85,
-} as const satisfies Transition;
+/** Weighted tab slide — heavy mass and light damping give momentum and a soft overshoot. */
+const APPLE_WEIGHTED_SLIDE = {
+  type: "spring" as const,
+  stiffness: 240,
+  damping: 21,
+  mass: 1.2,
+  restDelta: 0.5,
+};
+
+const TAB_EXIT_SPRING = {
+  type: "spring" as const,
+  stiffness: 260,
+  damping: 26,
+  mass: 1.1,
+};
 
 /** Dock padding (Tailwind p-1.5) — lens and pointer math share this inset. */
 const DOCK_PADDING_PX = 6;
@@ -71,26 +82,26 @@ const DASHBOARD_TAB_ORDER: DashboardTab[] = ["units", "ledger", "expenses"];
 
 const tabPanelVariants = {
   enter: (direction: number) => ({
-    opacity: 0,
-    x: direction * 48,
-    scale: 0.97,
+    x: direction > 0 ? "92%" : "-92%",
+    opacity: 0.65,
+    scale: 0.96,
   }),
   center: {
-    opacity: 1,
     x: 0,
+    opacity: 1,
     scale: 1,
-    transition: TAB_ENTER_SPRING,
+    transition: APPLE_WEIGHTED_SLIDE,
   },
   exit: (direction: number) => ({
-    opacity: 0,
-    x: direction * -48,
-    scale: 0.97,
-    transition: {
-      duration: 0.18,
-      ease: [0.32, 0.72, 0, 1] as [number, number, number, number],
-    },
+    x: direction > 0 ? "-92%" : "92%",
+    opacity: 0.55,
+    scale: 0.96,
+    transition: TAB_EXIT_SPRING,
   }),
 };
+
+const SWIPE_OFFSET_THRESHOLD = 65;
+const SWIPE_VELOCITY_THRESHOLD = 350;
 
 type HapticType =
   | "selection"
@@ -2109,16 +2120,40 @@ export default function Home() {
   const dockGestureRef = useRef<{
     pointerId: number;
     startIndex: number;
+    left: number;
+    width: number;
+    overscrolling: boolean;
   } | null>(null);
+  const dockSquashTimerRef = useRef<number | null>(null);
   const dockIndexRef = useRef(0);
   const [isDraggingDock, setIsDraggingDock] = useState(false);
   const [dockInnerWidth, setDockInnerWidth] = useState(0);
   const lensX = useMotionValue(0);
   const smoothLensX = useSpring(lensX, {
-    stiffness: 420,
-    damping: 28,
-    mass: 0.75,
+    stiffness: 320,
+    damping: 22,
+    mass: 1.05,
   });
+  const dockStretchXTarget = useMotionValue(1);
+  const dockStretchYTarget = useMotionValue(1);
+  const dockShiftXTarget = useMotionValue(0);
+  const dockOriginX = useMotionValue(0.5);
+  const dockStretchSpring = { stiffness: 360, damping: 22, mass: 0.8 };
+  const dockStretchX = useSpring(dockStretchXTarget, dockStretchSpring);
+  const dockStretchY = useSpring(dockStretchYTarget, dockStretchSpring);
+  const dockShiftX = useSpring(dockShiftXTarget, dockStretchSpring);
+  const lensVelocity = useVelocity(smoothLensX);
+  const lensSpeed = useTransform(lensVelocity, (velocity) =>
+    Math.min(Math.abs(velocity) / 2400, 1),
+  );
+  const lensVelocityStretchX = useSpring(
+    useTransform(lensSpeed, (speed) => 1 + 0.12 * speed),
+    { stiffness: 500, damping: 32, mass: 0.5 },
+  );
+  const lensVelocityStretchY = useSpring(
+    useTransform(lensSpeed, (speed) => 1 - 0.06 * speed),
+    { stiffness: 500, damping: 32, mass: 0.5 },
+  );
   const dockTabWidth = dockInnerWidth / dockTabs.length;
   const activeTabIndex = Math.max(
     0,
@@ -2158,15 +2193,40 @@ export default function Home() {
     if (!node) {
       return;
     }
+    const gesture = dockGestureRef.current;
+    if (!gesture) {
+      return;
+    }
     const count = dockTabs.length;
     const innerWidth = Math.max(0, node.clientWidth - DOCK_PADDING_PX * 2);
     const tabWidth = innerWidth / count;
     if (tabWidth <= 0) {
       return;
     }
-    const rect = node.getBoundingClientRect();
+    // Geometry is captured at pointer-down so the stretching pill doesn't skew the math.
+    const pillX = clientX - gesture.left;
+    const overscroll =
+      pillX < 0 ? pillX : pillX > gesture.width ? pillX - gesture.width : 0;
+    if (overscroll !== 0) {
+      const pull = Math.tanh(Math.abs(overscroll) / 80);
+      const direction = overscroll < 0 ? -1 : 1;
+      dockOriginX.set(direction < 0 ? 1 : 0);
+      dockStretchXTarget.set(1 + 0.1 * pull);
+      dockStretchYTarget.set(1 - 0.08 * pull);
+      dockShiftXTarget.set(direction * 10 * pull);
+      if (!gesture.overscrolling) {
+        gesture.overscrolling = true;
+        triggerHaptic("light");
+      }
+    } else if (gesture.overscrolling) {
+      gesture.overscrolling = false;
+      dockStretchXTarget.set(1);
+      dockStretchYTarget.set(1);
+      dockShiftXTarget.set(0);
+    }
+
     const relativeX = Math.min(
-      Math.max(clientX - rect.left - node.clientLeft - DOCK_PADDING_PX, 0),
+      Math.max(pillX - node.clientLeft - DOCK_PADDING_PX, 0),
       innerWidth,
     );
     lensX.set(
@@ -2189,11 +2249,28 @@ export default function Home() {
       return;
     }
     event.currentTarget.setPointerCapture(event.pointerId);
+    const rect = event.currentTarget.getBoundingClientRect();
     dockGestureRef.current = {
       pointerId: event.pointerId,
       startIndex: dockIndexRef.current,
+      left: rect.left,
+      width: rect.width,
+      overscrolling: false,
     };
     setIsDraggingDock(true);
+    dockOriginX.set(0.5);
+    dockStretchXTarget.set(1.04);
+    dockStretchYTarget.set(0.96);
+    if (dockSquashTimerRef.current !== null) {
+      window.clearTimeout(dockSquashTimerRef.current);
+    }
+    dockSquashTimerRef.current = window.setTimeout(() => {
+      dockSquashTimerRef.current = null;
+      if (!dockGestureRef.current?.overscrolling) {
+        dockStretchXTarget.set(1);
+        dockStretchYTarget.set(1);
+      }
+    }, 110);
     followDockPointer(event.clientX);
   }
 
@@ -2210,14 +2287,49 @@ export default function Home() {
       return;
     }
     dockGestureRef.current = null;
+    if (dockSquashTimerRef.current !== null) {
+      window.clearTimeout(dockSquashTimerRef.current);
+      dockSquashTimerRef.current = null;
+    }
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
+    dockStretchXTarget.set(1);
+    dockStretchYTarget.set(1);
+    dockShiftXTarget.set(0);
     setIsDraggingDock(false);
     if (dockIndexRef.current !== gesture.startIndex) {
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
   }
+
+  function handleTabSwipeEnd(_event: unknown, info: PanInfo) {
+    const index = DASHBOARD_TAB_ORDER.indexOf(activeTab);
+    const goNext =
+      info.offset.x < -SWIPE_OFFSET_THRESHOLD ||
+      info.velocity.x < -SWIPE_VELOCITY_THRESHOLD;
+    const goPrevious =
+      info.offset.x > SWIPE_OFFSET_THRESHOLD ||
+      info.velocity.x > SWIPE_VELOCITY_THRESHOLD;
+    if (goNext && index < DASHBOARD_TAB_ORDER.length - 1) {
+      triggerHaptic("selection");
+      setTabDirection(1);
+      setActiveTab(DASHBOARD_TAB_ORDER[index + 1]);
+    } else if (goPrevious && index > 0) {
+      triggerHaptic("selection");
+      setTabDirection(-1);
+      setActiveTab(DASHBOARD_TAB_ORDER[index - 1]);
+    }
+  }
+
+  const tabPanelDragProps = {
+    drag: "x" as const,
+    dragDirectionLock: true,
+    dragConstraints: { left: 0, right: 0 },
+    dragElastic: 0.35,
+    dragTransition: { bounceStiffness: 240, bounceDamping: 21 },
+    onDragEnd: handleTabSwipeEnd,
+  };
 
   const hasValidElectricityRate =
     electricityRateInput !== "" &&
@@ -5382,6 +5494,7 @@ export default function Home() {
               key="tab-units"
               custom={tabDirection}
               variants={tabPanelVariants}
+              {...tabPanelDragProps}
               initial={reduceMotion ? false : "enter"}
               animate="center"
               exit={reduceMotion ? undefined : "exit"}
@@ -6062,6 +6175,7 @@ export default function Home() {
               key="tab-expenses"
               custom={tabDirection}
               variants={tabPanelVariants}
+              {...tabPanelDragProps}
               initial={reduceMotion ? false : "enter"}
               animate="center"
               exit={reduceMotion ? undefined : "exit"}
@@ -6205,6 +6319,7 @@ export default function Home() {
               key="tab-ledger"
               custom={tabDirection}
               variants={tabPanelVariants}
+              {...tabPanelDragProps}
               initial={reduceMotion ? false : "enter"}
               animate="center"
               exit={reduceMotion ? undefined : "exit"}
@@ -6569,7 +6684,7 @@ export default function Home() {
         aria-label="Primary"
         className="pointer-events-none fixed bottom-5 left-1/2 z-40 flex w-full max-w-6xl -translate-x-1/2 items-center justify-center gap-3 px-4"
       >
-        <div
+        <motion.div
           ref={attachDockNode}
           role="tablist"
           aria-label="Dashboard tabs"
@@ -6577,6 +6692,12 @@ export default function Home() {
           onPointerMove={handleDockPointerMove}
           onPointerUp={endDockPointer}
           onPointerCancel={endDockPointer}
+          style={{
+            scaleX: dockStretchX,
+            scaleY: dockStretchY,
+            x: dockShiftX,
+            originX: dockOriginX,
+          }}
           className={`pointer-events-auto relative grid w-[min(19rem,calc(100vw-7.5rem))] touch-none select-none ${
             dockTabs.length === 2 ? "grid-cols-2" : "grid-cols-3"
           } rounded-full p-1.5 ${
@@ -6597,12 +6718,20 @@ export default function Home() {
               x: smoothLensX,
               width: `calc((100% - ${DOCK_PADDING_PX * 2}px) / ${dockTabs.length})`,
             }}
-            className={`pointer-events-none absolute bottom-1.5 left-1.5 top-1.5 z-0 rounded-full border backdrop-blur-md ${
-              isNightMode
-                ? "border-white/40 bg-white/25 shadow-[0_8px_24px_rgba(0,0,0,0.35),inset_0_1px_2px_rgba(255,255,255,0.45)]"
-                : "border-white bg-white/90 shadow-[0_8px_24px_rgba(0,0,0,0.14),inset_0_1px_2px_rgba(255,255,255,1)]"
-            }`}
-          />
+            className="pointer-events-none absolute bottom-1.5 left-1.5 top-1.5 z-0"
+          >
+            <motion.div
+              style={{
+                scaleX: lensVelocityStretchX,
+                scaleY: lensVelocityStretchY,
+              }}
+              className={`h-full w-full rounded-full border backdrop-blur-md ${
+                isNightMode
+                  ? "border-white/40 bg-white/25 shadow-[0_8px_24px_rgba(0,0,0,0.35),inset_0_1px_2px_rgba(255,255,255,0.45)]"
+                  : "border-white bg-white/90 shadow-[0_8px_24px_rgba(0,0,0,0.14),inset_0_1px_2px_rgba(255,255,255,1)]"
+              }`}
+            />
+          </motion.div>
           {dockTabs.map((tab) => {
             const selected = activeTab === tab.id;
             return (
@@ -6707,7 +6836,7 @@ export default function Home() {
               </button>
             );
           })}
-        </div>
+        </motion.div>
 
         <div className="relative shrink-0">
           {scanningReceipt ? (
