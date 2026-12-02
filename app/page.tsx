@@ -2,12 +2,14 @@
 
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   type CSSProperties,
   type FormEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
 import {
@@ -20,7 +22,9 @@ import {
   AnimatePresence,
   LayoutGroup,
   motion,
+  useMotionValue,
   useReducedMotion,
+  useSpring,
   type Transition,
 } from "framer-motion";
 
@@ -50,21 +54,16 @@ const APPLE_MODAL = {
   mass: 0.95,
 } as const satisfies Transition;
 
-/** Sliding Liquid Glass active capsule. */
-const LIQUID_GLASS_PILL = {
-  type: "spring",
-  stiffness: 380,
-  damping: 28,
-  mass: 0.8,
-} as const satisfies Transition;
-
 /** Directional tab panel enter spring. */
 const TAB_ENTER_SPRING = {
   type: "spring",
-  stiffness: 320,
-  damping: 30,
+  stiffness: 300,
+  damping: 28,
   mass: 0.85,
 } as const satisfies Transition;
+
+/** Dock padding (Tailwind p-1.5) — lens and pointer math share this inset. */
+const DOCK_PADDING_PX = 6;
 
 type DashboardTab = "units" | "ledger" | "expenses";
 
@@ -73,8 +72,8 @@ const DASHBOARD_TAB_ORDER: DashboardTab[] = ["units", "ledger", "expenses"];
 const tabPanelVariants = {
   enter: (direction: number) => ({
     opacity: 0,
-    x: direction * 28,
-    scale: 0.985,
+    x: direction * 48,
+    scale: 0.97,
   }),
   center: {
     opacity: 1,
@@ -84,10 +83,10 @@ const tabPanelVariants = {
   },
   exit: (direction: number) => ({
     opacity: 0,
-    x: direction * -28,
-    scale: 0.985,
+    x: direction * -48,
+    scale: 0.97,
     transition: {
-      duration: 0.16,
+      duration: 0.18,
       ease: [0.32, 0.72, 0, 1] as [number, number, number, number],
     },
   }),
@@ -2103,6 +2102,121 @@ export default function Home() {
     const to = DASHBOARD_TAB_ORDER.indexOf(next);
     setTabDirection(to === from ? 0 : to > from ? 1 : -1);
     setActiveTab(next);
+  }
+
+  const dockRef = useRef<HTMLDivElement | null>(null);
+  const dockObserverRef = useRef<ResizeObserver | null>(null);
+  const dockGestureRef = useRef<{
+    pointerId: number;
+    startIndex: number;
+  } | null>(null);
+  const dockIndexRef = useRef(0);
+  const [isDraggingDock, setIsDraggingDock] = useState(false);
+  const [dockInnerWidth, setDockInnerWidth] = useState(0);
+  const lensX = useMotionValue(0);
+  const smoothLensX = useSpring(lensX, {
+    stiffness: 420,
+    damping: 28,
+    mass: 0.75,
+  });
+  const dockTabWidth = dockInnerWidth / dockTabs.length;
+  const activeTabIndex = Math.max(
+    0,
+    dockTabs.findIndex((tab) => tab.id === activeTab),
+  );
+
+  const attachDockNode = useCallback((node: HTMLDivElement | null) => {
+    dockObserverRef.current?.disconnect();
+    dockObserverRef.current = null;
+    dockRef.current = node;
+    if (!node) {
+      return;
+    }
+    const measure = () =>
+      setDockInnerWidth(Math.max(0, node.clientWidth - DOCK_PADDING_PX * 2));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    dockObserverRef.current = observer;
+  }, []);
+
+  useEffect(() => {
+    const offset = dockIndexRef.current * dockTabWidth;
+    lensX.jump(offset);
+    smoothLensX.jump(offset);
+  }, [dockTabWidth, lensX, smoothLensX]);
+
+  useEffect(() => {
+    dockIndexRef.current = activeTabIndex;
+    if (!isDraggingDock) {
+      lensX.set(activeTabIndex * dockTabWidth);
+    }
+  }, [activeTabIndex, dockTabWidth, isDraggingDock, lensX]);
+
+  function followDockPointer(clientX: number) {
+    const node = dockRef.current;
+    if (!node) {
+      return;
+    }
+    const count = dockTabs.length;
+    const innerWidth = Math.max(0, node.clientWidth - DOCK_PADDING_PX * 2);
+    const tabWidth = innerWidth / count;
+    if (tabWidth <= 0) {
+      return;
+    }
+    const rect = node.getBoundingClientRect();
+    const relativeX = Math.min(
+      Math.max(clientX - rect.left - node.clientLeft - DOCK_PADDING_PX, 0),
+      innerWidth,
+    );
+    lensX.set(
+      Math.min(Math.max(relativeX - tabWidth / 2, 0), innerWidth - tabWidth),
+    );
+
+    const index = Math.min(count - 1, Math.floor(relativeX / tabWidth));
+    const previous = dockIndexRef.current;
+    if (index === previous) {
+      return;
+    }
+    dockIndexRef.current = index;
+    triggerHaptic("selection");
+    setTabDirection(index > previous ? 1 : -1);
+    setActiveTab(dockTabs[index].id);
+  }
+
+  function handleDockPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.pointerType === "mouse" && event.button !== 0) {
+      return;
+    }
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dockGestureRef.current = {
+      pointerId: event.pointerId,
+      startIndex: dockIndexRef.current,
+    };
+    setIsDraggingDock(true);
+    followDockPointer(event.clientX);
+  }
+
+  function handleDockPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    if (dockGestureRef.current?.pointerId !== event.pointerId) {
+      return;
+    }
+    followDockPointer(event.clientX);
+  }
+
+  function endDockPointer(event: ReactPointerEvent<HTMLDivElement>) {
+    const gesture = dockGestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) {
+      return;
+    }
+    dockGestureRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    setIsDraggingDock(false);
+    if (dockIndexRef.current !== gesture.startIndex) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
   }
 
   const hasValidElectricityRate =
@@ -5261,6 +5375,7 @@ export default function Home() {
           </div>
         ) : null}
 
+        <div className="relative overflow-x-clip">
         <AnimatePresence custom={tabDirection} mode="popLayout" initial={false}>
           {activeTab === "units" ? (
             <motion.div
@@ -6446,6 +6561,7 @@ export default function Home() {
             </motion.div>
           )}
         </AnimatePresence>
+        </div>
 
       </main>
 
@@ -6454,26 +6570,57 @@ export default function Home() {
         className="pointer-events-none fixed bottom-5 left-1/2 z-40 flex w-full max-w-6xl -translate-x-1/2 items-center justify-center gap-3 px-4"
       >
         <div
-          className={`pointer-events-auto flex items-center gap-1 rounded-full p-1.5 ${
+          ref={attachDockNode}
+          role="tablist"
+          aria-label="Dashboard tabs"
+          onPointerDown={handleDockPointerDown}
+          onPointerMove={handleDockPointerMove}
+          onPointerUp={endDockPointer}
+          onPointerCancel={endDockPointer}
+          className={`pointer-events-auto relative grid w-[min(19rem,calc(100vw-7.5rem))] touch-none select-none ${
+            dockTabs.length === 2 ? "grid-cols-2" : "grid-cols-3"
+          } rounded-full p-1.5 ${
             isNightMode
               ? "border border-white/20 bg-[#1C1C1E]/60 shadow-[0_16px_40px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.2)] backdrop-blur-2xl backdrop-saturate-150"
               : "border border-white/80 bg-white/60 shadow-[0_12px_32px_rgba(0,0,0,0.12),inset_0_1px_1px_rgba(255,255,255,0.95)] backdrop-blur-2xl backdrop-saturate-150"
           }`}
         >
+          <motion.div
+            aria-hidden="true"
+            initial={false}
+            animate={{
+              scale: isDraggingDock ? 1.08 : 1,
+              scaleX: isDraggingDock ? 1.06 : 1,
+            }}
+            transition={APPLE_SNAPPY}
+            style={{
+              x: smoothLensX,
+              width: `calc((100% - ${DOCK_PADDING_PX * 2}px) / ${dockTabs.length})`,
+            }}
+            className={`pointer-events-none absolute bottom-1.5 left-1.5 top-1.5 z-0 rounded-full border backdrop-blur-md ${
+              isNightMode
+                ? "border-white/40 bg-white/25 shadow-[0_8px_24px_rgba(0,0,0,0.35),inset_0_1px_2px_rgba(255,255,255,0.45)]"
+                : "border-white bg-white/90 shadow-[0_8px_24px_rgba(0,0,0,0.14),inset_0_1px_2px_rgba(255,255,255,1)]"
+            }`}
+          />
           {dockTabs.map((tab) => {
             const selected = activeTab === tab.id;
             return (
-              <motion.button
+              <button
                 key={tab.id}
                 type="button"
-                whileTap={{ scale: 0.92 }}
-                transition={APPLE_SNAPPY}
-                onClick={() => {
+                role="tab"
+                aria-selected={selected}
+                onClick={(event) => {
+                  // Pointer taps are handled by the dock; this covers keyboard activation.
+                  if (event.detail !== 0) {
+                    return;
+                  }
                   triggerHaptic("selection");
                   selectDashboardTab(tab.id);
                   window.scrollTo({ top: 0, behavior: "smooth" });
                 }}
-                className={`relative flex flex-col items-center rounded-full px-4 py-1.5 ${
+                className={`relative z-10 flex min-w-0 flex-col items-center justify-center rounded-full py-1.5 ${
                   selected
                     ? isNightMode
                       ? "text-white"
@@ -6482,21 +6629,10 @@ export default function Home() {
                 }`}
                 aria-current={selected ? "page" : undefined}
               >
-                {selected ? (
-                  <motion.div
-                    layoutId="liquidGlassActiveTab"
-                    className={`absolute inset-0 rounded-full ${
-                      isNightMode
-                        ? "bg-white/15 shadow-[0_2px_10px_rgba(0,0,0,0.3),inset_0_1px_1px_rgba(255,255,255,0.25)]"
-                        : "bg-white/85 shadow-[0_2px_10px_rgba(0,0,0,0.08),inset_0_1px_1px_rgba(255,255,255,1)]"
-                    }`}
-                    transition={LIQUID_GLASS_PILL}
-                  />
-                ) : null}
                 <span className="relative z-10 flex flex-col items-center gap-0.5">
                   <motion.div
                     animate={{
-                      scale: selected ? 1.12 : 1,
+                      scale: selected ? 1.1 : 0.96,
                       y: selected ? -1.5 : 0,
                     }}
                     transition={APPLE_SNAPPY}
@@ -6557,11 +6693,18 @@ export default function Home() {
                       </svg>
                     )}
                   </motion.div>
-                  <span className="text-[10px] font-medium leading-none">
+                  <motion.span
+                    animate={{
+                      scale: selected ? 1.1 : 0.96,
+                      y: selected ? -1.5 : 0,
+                    }}
+                    transition={APPLE_SNAPPY}
+                    className="text-[10px] font-medium leading-none"
+                  >
                     {tab.label}
-                  </span>
+                  </motion.span>
                 </span>
-              </motion.button>
+              </button>
             );
           })}
         </div>
