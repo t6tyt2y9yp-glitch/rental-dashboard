@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type FormEvent,
   type ReactNode,
 } from "react";
@@ -223,6 +224,8 @@ type ReceiptErrorType = "EXTERNAL_OVERLOAD" | "IMAGE_ERROR";
 
 type BatchFailedItem = {
   fileName: string;
+  /** Tenant/unit name detected by OCR, shown instead of the raw filename. */
+  unitLabel?: string | null;
   /** Clean Staff-facing reason (no HTTP codes / API internals). */
   reason: string;
   errorType: ReceiptErrorType;
@@ -1046,9 +1049,17 @@ function fieldClassFor(night: boolean) {
 
 function compactFieldClassFor(night: boolean) {
   return night
-    ? "h-9 w-full rounded-lg border border-white/10 bg-[#2C2C2E] px-2.5 text-sm font-normal tabular-nums text-white placeholder-zinc-500 outline-none focus:border-zinc-500"
-    : "h-9 w-full rounded-lg border border-black/10 bg-white px-2.5 text-sm font-normal tabular-nums text-slate-900 placeholder-slate-400 outline-none focus:border-slate-400";
+    ? "block h-9 w-full max-w-full min-w-0 appearance-none rounded-lg border border-white/10 bg-[#2C2C2E] px-2.5 text-sm font-normal tabular-nums text-white placeholder-zinc-500 outline-none focus:border-zinc-500"
+    : "block h-9 w-full max-w-full min-w-0 appearance-none rounded-lg border border-black/10 bg-white px-2.5 text-sm font-normal tabular-nums text-slate-900 placeholder-slate-400 outline-none focus:border-slate-400";
 }
+
+const selectChevronStyle: CSSProperties = {
+  backgroundImage:
+    "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E\")",
+  backgroundRepeat: "no-repeat",
+  backgroundPosition: "right 0.6rem center",
+  backgroundSize: "0.75rem",
+};
 
 const primaryButtonClass =
   "inline-flex min-h-12 w-full items-center justify-center rounded-lg bg-slate-900 px-4 py-3 text-sm font-medium text-white hover:bg-slate-700 sm:w-auto";
@@ -3138,6 +3149,26 @@ export default function Home() {
     };
   }, [activeBillingPeriod, ledger, units]);
 
+  const batchUnpaidMissing = useMemo<BatchMatchedUnit[]>(() => {
+    const matchedIds = new Set(batchMatched.map((unit) => unit.unitId));
+    return units
+      .filter(
+        (unit) =>
+          unit.status === "Occupied" &&
+          unit.paymentStatus === "Unpaid" &&
+          !unit.receiptUrl &&
+          !matchedIds.has(unit.id),
+      )
+      .map((unit) => ({
+        unitId: unit.id,
+        label: unit.label,
+        baseRent: unit.baseRent,
+      }))
+      .sort((a, b) =>
+        a.label.localeCompare(b.label, undefined, { numeric: true }),
+      );
+  }, [batchMatched, units]);
+
   function requestBillingPeriodStep(direction: "next" | "prev") {
     triggerHaptic("selection");
     if (!isAdmin || startingNewMonth || confirmingPeriodChange) {
@@ -3814,9 +3845,9 @@ export default function Home() {
           </p>
         ) : null}
 
-        <div className="grid grid-cols-2 gap-2.5">
-          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
-            Previous kWh
+        <div className="grid grid-cols-2 gap-x-3 gap-y-2.5">
+          <label className={`block min-w-0 ${compactLabelClass}`}>
+            <span className="mb-1 block truncate">Previous kWh</span>
             <input
               type="number"
               min="0"
@@ -3843,8 +3874,8 @@ export default function Home() {
               className={`${compactFieldClass}${readOnlyField}`}
             />
           </label>
-          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
-            Current kWh
+          <label className={`block min-w-0 ${compactLabelClass}`}>
+            <span className="mb-1 block truncate">Current kWh</span>
             <input
               type="number"
               min="0"
@@ -3864,8 +3895,8 @@ export default function Home() {
             />
           </label>
 
-          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
-            Rent Paid
+          <label className={`block min-w-0 ${compactLabelClass}`}>
+            <span className="mb-1 block truncate">Rent Paid</span>
             <input
               type="number"
               min="0"
@@ -3884,8 +3915,8 @@ export default function Home() {
               className={compactFieldClass}
             />
           </label>
-          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
-            Electricity Paid
+          <label className={`block min-w-0 ${compactLabelClass}`}>
+            <span className="mb-1 block truncate">Electricity Paid</span>
             <input
               type="number"
               min="0"
@@ -3905,8 +3936,8 @@ export default function Home() {
             />
           </label>
 
-          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
-            Payment Date
+          <label className={`block min-w-0 ${compactLabelClass}`}>
+            <span className="mb-1 block truncate">Payment Date</span>
             <input
               type="date"
               value={item.paymentDate}
@@ -3923,14 +3954,15 @@ export default function Home() {
               className={compactFieldClass}
             />
           </label>
-          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
-            Payment Method
+          <label className={`block min-w-0 ${compactLabelClass}`}>
+            <span className="mb-1 block truncate">Payment Method</span>
             <select
               value={item.paymentMethod}
               onChange={(event) =>
                 void changeMethod(item, event.target.value as PaymentMethod)
               }
-              className={compactFieldClass}
+              className={`${compactFieldClass} pr-7`}
+              style={selectChevronStyle}
             >
               <option value="" disabled>
                 Choose
@@ -3943,8 +3975,8 @@ export default function Home() {
             </select>
           </label>
 
-          <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
-            Total Paid
+          <label className={`block min-w-0 ${compactLabelClass}`}>
+            <span className="mb-1 block truncate">Total Paid</span>
             <input
               type="number"
               min="0"
@@ -3963,16 +3995,17 @@ export default function Home() {
               className={compactFieldClass}
             />
           </label>
-          <div className="grid grid-cols-1 gap-2.5">
-            <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
-              Unit Status
+          <div className="grid min-w-0 grid-cols-1 gap-2.5">
+            <label className={`block min-w-0 ${compactLabelClass}`}>
+              <span className="mb-1 block truncate">Unit Status</span>
               {isAdmin ? (
                 <select
                   value={item.status}
                   onChange={(event) =>
                     void changeStatus(item, event.target.value as UnitStatus)
                   }
-                  className={compactFieldClass}
+                  className={`${compactFieldClass} pr-7`}
+              style={selectChevronStyle}
                 >
                   {UNIT_STATUSES.map((status) => (
                     <option key={status} value={status}>
@@ -3991,8 +4024,8 @@ export default function Home() {
               )}
             </label>
             {isAdmin ? (
-              <label className={`flex flex-col gap-1 ${compactLabelClass}`}>
-                Payment Status
+              <label className={`block min-w-0 ${compactLabelClass}`}>
+                <span className="mb-1 block truncate">Payment Status</span>
                 <select
                   value={item.paymentStatus}
                   onChange={(event) => {
@@ -4003,7 +4036,8 @@ export default function Home() {
                     }
                     void changePaymentStatus(item, next);
                   }}
-                  className={`${compactFieldClass} ${statusTone(item.paymentStatus, isNightMode)}`}
+                  className={`${compactFieldClass} pr-7 ${statusTone(item.paymentStatus, isNightMode)}`}
+                  style={selectChevronStyle}
                 >
                   {PAYMENT_STATUSES.map((status) => (
                     <option
@@ -4021,8 +4055,8 @@ export default function Home() {
             ) : null}
           </div>
 
-          <label className={`col-span-2 flex flex-col gap-1 ${compactLabelClass}`}>
-            Billing Period
+          <label className={`col-span-2 block min-w-0 ${compactLabelClass}`}>
+            <span className="mb-1 block truncate">Billing Period</span>
             <input
               type="text"
               value={item.billingPeriod}
@@ -4243,10 +4277,13 @@ export default function Home() {
     const sanitizedKwh = sanitizeKwhReading(extraction.current_kwh);
     const parsedKwh = Number(sanitizedKwh);
     if (!sanitizedKwh || !Number.isFinite(parsedKwh)) {
+      const detectedUnit =
+        typeof extraction.unit === "string" ? extraction.unit.trim() : "";
       return {
         matched: null,
         failed: {
           fileName: file.name,
+          unitLabel: detectedUnit || null,
           reason: formatAlert(
             "The receipt did not include a readable kWh reading.",
           ),
@@ -4265,6 +4302,7 @@ export default function Home() {
         matched: null,
         failed: {
           fileName: file.name,
+          unitLabel: unitName || null,
           reason: formatAlert(
             unitName
               ? `No unit matches “${unitName}”.`
@@ -4309,6 +4347,7 @@ export default function Home() {
         },
         failed: {
           fileName: file.name,
+          unitLabel: matched.label,
           reason: `Matched ${matched.label}, but the receipt image could not be saved—please retry.`,
           adminDetails: `[API] Receipt image was not stored: ${stripAlertSuffixes(uploadMessage)}`,
           errorType: "EXTERNAL_OVERLOAD",
@@ -5390,10 +5429,14 @@ export default function Home() {
                   {monthlyPeriodProgress.total}
                 </span>{" "}
                 Paid
-                <span className={`font-medium ${mutedTextClass}`}> · </span>
-                <span className="tabular-nums">
-                  {peso(monthlyPeriodProgress.collected)}
-                </span>
+                {isAdmin ? (
+                  <>
+                    <span className={`font-medium ${mutedTextClass}`}> · </span>
+                    <span className="tabular-nums">
+                      {peso(monthlyPeriodProgress.collected)}
+                    </span>
+                  </>
+                ) : null}
               </p>
               <div
                 className={`absolute inset-x-0 bottom-0 h-[2px] ${
@@ -5475,28 +5518,50 @@ export default function Home() {
           {!scanningReceipt &&
           (batchMatched.length > 0 || batchFailed.length > 0) ? (
             <div
-              className={`rounded-xl px-4 py-4 ${
+              className={`overflow-hidden rounded-xl px-4 py-3 ${
                 isNightMode
-                  ? "border border-zinc-800 bg-[#1C1C1E]"
-                  : "border border-slate-200 bg-white"
+                  ? "border border-white/10 bg-[#1C1C1E]"
+                  : "border border-black/10 bg-white"
               } ${THEME_TRANSITION}`}
             >
-              {batchMatched.length > 0 ? (
-                <div>
-                  <p
-                    className={`text-sm font-medium ${
-                      isNightMode ? "text-zinc-100" : "text-slate-800"
-                    }`}
-                  >
-                    Matched Units
-                  </p>
-                  <div className="mt-2 flex flex-wrap gap-2">
+              <div className="min-w-0">
+                <p className={`${compactLabelClass} mb-2`}>Matched Scans</p>
+                {batchMatched.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
                     {batchMatched.map((unit) => (
                       <button
                         key={unit.unitId}
                         type="button"
                         onClick={() => focusMatchedUnit(unit)}
-                        className="rounded-full bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-700"
+                        className="rounded-full bg-slate-900 px-3 py-1 text-xs font-semibold text-white hover:bg-slate-700"
+                      >
+                        {unit.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className={`text-xs ${mutedTextClass}`}>
+                    No receipts matched yet.
+                  </p>
+                )}
+              </div>
+
+              {batchUnpaidMissing.length > 0 ? (
+                <div className={`mt-3 min-w-0 border-t pt-3 ${hairlineBorderClass}`}>
+                  <p className={`${compactLabelClass} mb-2`}>
+                    Still Unpaid / Missing Scan
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {batchUnpaidMissing.map((unit) => (
+                      <button
+                        key={unit.unitId}
+                        type="button"
+                        onClick={() => focusMatchedUnit(unit)}
+                        className={`rounded-full border px-3 py-1 text-xs font-medium ${
+                          isNightMode
+                            ? "border-amber-400/25 bg-amber-400/10 text-amber-200 hover:bg-amber-400/20"
+                            : "border-amber-300/60 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                        }`}
                       >
                         {unit.label}
                       </button>
@@ -5504,10 +5569,15 @@ export default function Home() {
                   </div>
                 </div>
               ) : null}
+
               {batchFailed.length > 0 ? (
-                <div className={batchMatched.length > 0 ? "mt-4" : undefined}>
+                <div className={`mt-3 min-w-0 border-t pt-3 ${hairlineBorderClass}`}>
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-sm font-medium text-rose-800">
+                    <p
+                      className={`${compactLabelClass} ${
+                        isNightMode ? "!text-rose-300" : "!text-rose-700"
+                      }`}
+                    >
                       Needs Attention / Failed
                     </p>
                     {batchFailed.some(
@@ -5528,72 +5598,43 @@ export default function Home() {
                       </motion.button>
                     ) : null}
                   </div>
-                  {(["EXTERNAL_OVERLOAD", "IMAGE_ERROR"] as const).map(
-                    (errorType) => {
-                      const items = batchFailed.filter(
-                        (item) => item.errorType === errorType,
-                      );
-                      if (items.length === 0) {
-                        return null;
-                      }
-
-                      const isServer = errorType === "EXTERNAL_OVERLOAD";
+                  <ul className="mt-2 space-y-1.5 text-sm">
+                    {batchFailed.map((item, index) => {
+                      const isServer = item.errorType === "EXTERNAL_OVERLOAD";
+                      const detailText =
+                        isServer && isAdmin && item.adminDetails
+                          ? item.adminDetails
+                          : formatAlert(item.reason);
+                      const displayName =
+                        item.unitLabel?.trim() || `Receipt #${index + 1}`;
                       return (
-                        <div key={errorType} className="mt-3">
-                          <p
-                            className={`text-xs font-semibold uppercase tracking-wide ${
-                              isServer ? "text-amber-700" : "text-rose-700"
+                        <li
+                          key={`${item.errorType}-${index}-${displayName}`}
+                          className={`min-w-0 overflow-hidden break-words rounded-lg px-3 py-2 ${
+                            isServer
+                              ? isNightMode
+                                ? "bg-amber-400/10 text-amber-200"
+                                : "bg-amber-50 text-amber-900"
+                              : isNightMode
+                                ? "bg-rose-400/10 text-rose-200"
+                                : "bg-rose-50 text-rose-700"
+                          }`}
+                        >
+                          <span
+                            className={`mr-2 inline-flex rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                              isServer
+                                ? "bg-amber-200 text-amber-900"
+                                : "bg-rose-200 text-rose-900"
                             }`}
                           >
-                            {isServer
-                              ? "Server / External Error"
-                              : "Image / Receipt Error"}
-                          </p>
-                          <ul className="mt-2 space-y-1.5 text-sm">
-                            {items.map((item) => {
-                              const detailText =
-                                isServer && isAdmin && item.adminDetails
-                                  ? item.adminDetails
-                                  : formatAlert(item.reason);
-                              return (
-                              <li
-                                key={`${errorType}-${item.fileName}-${detailText}`}
-                                className={`rounded-lg px-3 py-2 ${
-                                  isServer
-                                    ? "bg-amber-50 text-amber-900"
-                                    : "bg-rose-50 text-rose-700"
-                                }`}
-                              >
-                                <span
-                                  className={`mr-2 inline-flex rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
-                                    isServer
-                                      ? "bg-amber-200 text-amber-900"
-                                      : "bg-rose-200 text-rose-900"
-                                  }`}
-                                >
-                                  {isServer ? "Server" : "Image"}
-                                </span>
-                                <span className="font-medium">
-                                  {item.fileName}
-                                </span>
-                                <span
-                                  className={
-                                    isServer
-                                      ? "text-amber-800"
-                                      : "text-rose-600"
-                                  }
-                                >
-                                  {" "}
-                                  — {detailText}
-                                </span>
-                              </li>
-                              );
-                            })}
-                          </ul>
-                        </div>
+                            {isServer ? "Server" : "Image"}
+                          </span>
+                          <span className="font-semibold">{displayName}</span>
+                          <span className="opacity-90"> — {detailText}</span>
+                        </li>
                       );
-                    },
-                  )}
+                    })}
+                  </ul>
                 </div>
               ) : null}
             </div>
