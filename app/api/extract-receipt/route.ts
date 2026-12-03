@@ -8,26 +8,39 @@ const MAX_GEMINI_ATTEMPTS = 3;
 const SYSTEM_INSTRUCTION = `Analyze this handwritten rental receipt or notebook ledger page.
 Extract ALL of these fields:
 1. unit: the tenant or unit identifier next to "RECEIVED from" (e.g. "9n", "9N", "8N", "Unit 1"). Copy as written.
-2. current_kwh: the current kWh meter reading as a number ONLY (digits). Look anywhere near the top header / title area, including when the reading is jammed against printed text with no space (e.g. "RECEIPT713kwh", "RECEIPT 713 kWh", "713kwh"). Extract only the numeric value (713). Do not include the word kWh/Kwh.
-3. payment_date: the receipt date as ISO YYYY-MM-DD (e.g. "2026-11-18" from "Date: November 18, 2026").
-4. rent_paid: the rent peso amount as a number (e.g. 2500 from "₱2,500 + ₱126").
-5. electricity_paid: the electricity peso amount as a number (e.g. 126).
-6. billing_period: ALWAYS extract the period from parentheses and/or after "As payment for" / "payment for", even when handwriting is cursive or the hyphen is tight with no spaces (e.g. "October-November 2026", "(October-November 2026)"). Normalize to spaced hyphens like "October - November 2026". If the billing period is missing, blank, cut off, or unreadable, return null (not an empty string and not a guess).
-7. total_paid: the total peso amount paid as a number (e.g. 2626).
+2. payment_type: what this receipt pays for. Use exactly one of:
+   - "full": rent AND electricity were paid (e.g. "₱2,500 + ₱126").
+   - "rent_only": only RENT was paid; there is no electricity amount (e.g. "Rent only", "₱2,500 rent").
+   - "electricity_only": only ELECTRICITY was paid; there is no rent amount.
+3. current_reading: the current kWh meter reading as a number ONLY (digits). Look anywhere near the top header / title area, including when the reading is jammed against printed text with no space (e.g. "RECEIPT713kwh", "RECEIPT 713 kWh", "713kwh"). Extract only the numeric value (713). Do not include the word kWh/Kwh. If payment_type is "rent_only", return null. If the reading is missing or unreadable, return null — NEVER guess and NEVER skip the other fields.
+4. payment_date: the receipt date as ISO YYYY-MM-DD (e.g. "2026-11-18" from "Date: November 18, 2026").
+5. rent_paid: the rent peso amount as a number (e.g. 2500 from "₱2,500 + ₱126").
+6. electricity_paid: the electricity peso amount as a number (e.g. 126). Use 0 for rent_only receipts.
+7. billing_period: ALWAYS extract the period from parentheses and/or after "As payment for" / "payment for", even when handwriting is cursive or the hyphen is tight with no spaces (e.g. "October-November 2026", "(October-November 2026)"). Write month names in full with spaced hyphens like "October - November 2026" (expand abbreviations such as "Oct - Nov 2026"). If the billing period is missing, blank, cut off, or unreadable, return null (not an empty string and not a guess).
+8. total_paid: the total peso amount paid as a number (e.g. 2626).
+9. payment_method: "Cash" or "GCash" if the receipt shows it, otherwise null.
 
 Return ONLY a raw JSON object with exactly these keys:
-unit (string), current_kwh (number|null), payment_date (string|null), rent_paid (number|null), electricity_paid (number|null), billing_period (string|null), total_paid (number|null).
+unit (string), payment_type ("full"|"rent_only"|"electricity_only"), current_reading (number|null), payment_date (string|null), rent_paid (number|null), electricity_paid (number|null), billing_period (string|null), total_paid (number|null), payment_method (string|null).
 Do not use markdown or code fences.
-If a field is missing, use an empty string for unit/payment_date strings, null for billing_period when unreadable/missing, or null for numbers.`;
+If a field is missing, use an empty string for unit/payment_date strings, null for billing_period when unreadable/missing, or null for numbers. A missing kWh reading must never stop you from extracting the other fields.`;
+
+type PaymentType = "full" | "rent_only" | "electricity_only";
 
 type ReceiptExtraction = {
   unit: string;
+  payment_type: PaymentType;
+  current_reading: number | null;
+  /** Alias of current_reading kept for older clients. */
   current_kwh: number | null;
+  /** True when a full/electricity receipt has no readable kWh reading. */
+  missing_kwh: boolean;
   payment_date: string | null;
   rent_paid: number | null;
   electricity_paid: number | null;
   billing_period: string | null;
   total_paid: number | null;
+  payment_method: "Cash" | "GCash" | null;
 };
 
 type ReceiptErrorType = "EXTERNAL_OVERLOAD" | "IMAGE_ERROR";
@@ -169,16 +182,47 @@ function toNullableString(value: unknown): string | null {
   return text ? text : null;
 }
 
+const MONTH_FULL_NAMES: Record<string, string> = {
+  jan: "January",
+  january: "January",
+  feb: "February",
+  february: "February",
+  mar: "March",
+  march: "March",
+  apr: "April",
+  april: "April",
+  may: "May",
+  jun: "June",
+  june: "June",
+  jul: "July",
+  july: "July",
+  aug: "August",
+  august: "August",
+  sep: "September",
+  sept: "September",
+  september: "September",
+  oct: "October",
+  october: "October",
+  nov: "November",
+  november: "November",
+  dec: "December",
+  december: "December",
+};
+
 function normalizeBillingPeriod(value: unknown): string | null {
   const text = toNullableString(value);
   if (!text) {
     return null;
   }
 
-  // Drop wrapping parentheses and normalize tight month-month hyphens.
+  // Drop wrapping parentheses, expand month abbreviations, and space tight hyphens.
   const unwrapped = text.replace(/^\((.*)\)$/, "$1").trim();
-  const spaced = unwrapped
-    .replace(/([A-Za-z])\s*[-–—]\s*([A-Za-z])/g, "$1 - $2")
+  const expanded = unwrapped.replace(/[A-Za-z]+\.?/g, (token) => {
+    const key = token.replace(/\./g, "").toLowerCase();
+    return MONTH_FULL_NAMES[key] ?? token;
+  });
+  const spaced = expanded
+    .replace(/([A-Za-z0-9])\s*[-–—]\s*([A-Za-z0-9])/g, "$1 - $2")
     .replace(/\s+/g, " ")
     .trim();
   return spaced || null;
@@ -202,6 +246,51 @@ function toIsoDate(value: unknown): string | null {
   return new Date(parsed).toISOString().slice(0, 10);
 }
 
+function normalizePaymentType(
+  value: unknown,
+  rentPaid: number | null,
+  electricityPaid: number | null,
+): PaymentType {
+  const text = typeof value === "string" ? value.toLowerCase().trim() : "";
+  const compact = text.replace(/[^a-z]/g, "");
+  if (compact === "rentonly" || compact === "rent") {
+    return "rent_only";
+  }
+  if (
+    compact === "electricityonly" ||
+    compact === "electonly" ||
+    compact === "electricity" ||
+    compact === "elect"
+  ) {
+    return "electricity_only";
+  }
+  if (compact === "full" || compact === "rentandelectricity") {
+    return "full";
+  }
+
+  // Model gave nothing usable — infer from the amounts.
+  const hasRent = rentPaid !== null && rentPaid > 0;
+  const hasElectricity = electricityPaid !== null && electricityPaid > 0;
+  if (hasRent && !hasElectricity) {
+    return "rent_only";
+  }
+  if (hasElectricity && !hasRent) {
+    return "electricity_only";
+  }
+  return "full";
+}
+
+function normalizePaymentMethod(value: unknown): "Cash" | "GCash" | null {
+  const text = toNullableString(value)?.toLowerCase().replace(/[^a-z]/g, "");
+  if (text === "cash") {
+    return "Cash";
+  }
+  if (text === "gcash") {
+    return "GCash";
+  }
+  return null;
+}
+
 function parseReceipt(text: string): ReceiptExtraction {
   const trimmed = text.trim();
   const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
@@ -217,28 +306,56 @@ function parseReceipt(text: string): ReceiptExtraction {
     toNullableString(record.unit) ??
     toNullableString(record.unitName) ??
     "";
-  const current_kwh =
+  const payment_date = toIsoDate(record.payment_date);
+  const rawRent = toNullableNumber(record.rent_paid);
+  const rawElectricity = toNullableNumber(record.electricity_paid);
+  const billing_period = normalizeBillingPeriod(record.billing_period);
+  const rawTotal =
+    toNullableNumber(record.total_paid) ?? toNullableNumber(record.amountPaid);
+  const payment_type = normalizePaymentType(
+    record.payment_type,
+    rawRent,
+    rawElectricity,
+  );
+
+  const rawReading =
+    toNullableNumber(record.current_reading) ??
     toNullableNumber(record.current_kwh) ??
     toNullableNumber(record.currentReading);
-  const payment_date = toIsoDate(record.payment_date);
-  const rent_paid = toNullableNumber(record.rent_paid);
-  const electricity_paid = toNullableNumber(record.electricity_paid);
-  const billing_period = normalizeBillingPeriod(record.billing_period);
-  const total_paid =
-    toNullableNumber(record.total_paid) ?? toNullableNumber(record.amountPaid);
 
-  if (current_kwh === null) {
-    throw new Error("The receipt did not include a readable kWh reading.");
+  // Rent-only receipts never need a meter reading or electricity amount.
+  if (payment_type === "rent_only") {
+    return {
+      unit,
+      payment_type,
+      current_reading: null,
+      current_kwh: null,
+      missing_kwh: false,
+      payment_date,
+      rent_paid: rawRent ?? rawTotal,
+      electricity_paid: 0,
+      billing_period,
+      total_paid: rawTotal ?? rawRent,
+      payment_method: normalizePaymentMethod(record.payment_method),
+    };
   }
+
+  // A missing/unreadable kWh must never reject the scan — flag it instead.
+  const current_reading =
+    rawReading !== null && rawReading > 0 ? rawReading : null;
 
   return {
     unit,
-    current_kwh,
+    payment_type,
+    current_reading,
+    current_kwh: current_reading,
+    missing_kwh: current_reading === null,
     payment_date,
-    rent_paid,
-    electricity_paid,
+    rent_paid: rawRent,
+    electricity_paid: rawElectricity,
     billing_period,
-    total_paid,
+    total_paid: rawTotal,
+    payment_method: normalizePaymentMethod(record.payment_method),
   };
 }
 
@@ -324,16 +441,22 @@ const RECEIPT_RESPONSE_SCHEMA = {
   additionalProperties: false,
   required: [
     "unit",
-    "current_kwh",
+    "payment_type",
+    "current_reading",
     "payment_date",
     "rent_paid",
     "electricity_paid",
     "billing_period",
     "total_paid",
+    "payment_method",
   ],
   properties: {
     unit: { type: "string" },
-    current_kwh: {
+    payment_type: {
+      type: "string",
+      enum: ["full", "rent_only", "electricity_only"],
+    },
+    current_reading: {
       anyOf: [{ type: "number" }, { type: "null" }],
     },
     payment_date: {
@@ -350,6 +473,9 @@ const RECEIPT_RESPONSE_SCHEMA = {
     },
     total_paid: {
       anyOf: [{ type: "number" }, { type: "null" }],
+    },
+    payment_method: {
+      anyOf: [{ type: "string" }, { type: "null" }],
     },
   },
 } as const;

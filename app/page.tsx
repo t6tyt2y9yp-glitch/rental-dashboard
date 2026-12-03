@@ -15,6 +15,7 @@ import {
 import {
   createClient,
   type Session,
+  type RealtimePostgresChangesPayload,
   type SupabaseClient,
   type User,
 } from "@supabase/supabase-js";
@@ -130,6 +131,12 @@ function triggerHaptic(type: HapticType) {
 const UNIT_STATUSES = ["Occupied", "Vacant", "Maintenance"] as const;
 const PAYMENT_STATUSES = ["Paid", "Partial", "Unpaid"] as const;
 const PAYMENT_METHODS = ["Cash", "GCash"] as const;
+const PAYMENT_TYPES = ["full", "rent_only", "electricity_only"] as const;
+const PAYMENT_TYPE_LABELS: Record<(typeof PAYMENT_TYPES)[number], string> = {
+  full: "Full",
+  rent_only: "Rent Only",
+  electricity_only: "Electricity Only",
+};
 const ADMIN_EMAIL = "kylemata313131@gmail.com";
 const DISPLAY_NAME_BY_EMAIL: Record<string, string> = {
   [ADMIN_EMAIL]: "Kyle",
@@ -213,15 +220,21 @@ type RentTier = (typeof RENT_TIERS)[number];
 type UnitStatus = (typeof UNIT_STATUSES)[number];
 type PaymentStatus = (typeof PAYMENT_STATUSES)[number];
 type PaymentMethod = (typeof PAYMENT_METHODS)[number];
+type PaymentType = (typeof PAYMENT_TYPES)[number];
 
 type ReceiptExtraction = {
   unit: string;
-  current_kwh: number | null;
+  payment_type?: PaymentType | null;
+  current_reading?: number | null;
+  /** Legacy alias of current_reading. */
+  current_kwh?: number | null;
+  missing_kwh?: boolean;
   payment_date: string | null;
   rent_paid: number | null;
   electricity_paid: number | null;
   billing_period: string | null;
   total_paid: number | null;
+  payment_method?: PaymentMethod | null;
 };
 
 type BatchMatchedUnit = {
@@ -260,6 +273,10 @@ type DashboardUnit = {
   status: UnitStatus;
   paymentStatus: PaymentStatus;
   paymentMethod: PaymentMethod | "";
+  /** What the pending/active receipt covers (Full, Rent Only, Electricity Only). */
+  paymentType: PaymentType;
+  /** OCR could not read the kWh meter reading. Derived/cleared via isMissingKwh. */
+  missingKwh: boolean;
   paymentId: string | null;
   previousReading: string;
   currentReading: string;
@@ -299,7 +316,10 @@ type LedgerEntry = {
 
 type PaymentHistoryRecord = {
   id: string;
+  unitId: string | null;
   unitName: string;
+  paymentType: PaymentType | null;
+  totalDue: number | null;
   paymentDate: string | null;
   baseRent: number | null;
   rentPaid: number | null;
@@ -867,13 +887,16 @@ function PaymentStatusBadge({
   status,
   isMobile,
   className,
+  label,
 }: {
   status: PaymentStatus;
   isMobile: boolean;
   className: string;
+  label?: string;
 }) {
+  const text = label ?? status;
   if (!isMobile) {
-    return <span className={className}>{status}</span>;
+    return <span className={className}>{text}</span>;
   }
 
   return (
@@ -884,7 +907,7 @@ function PaymentStatusBadge({
       transition={APPLE_SNAPPY}
       className={className}
     >
-      {status}
+      {text}
     </motion.span>
   );
 }
@@ -1174,6 +1197,12 @@ function mapUnits(unitRows: UnitRow[], paymentRows: PaymentRow[]): DashboardUnit
         paymentMethod: asPaymentMethod(
           row.payment_method ?? payment?.payment_method ?? payment?.method,
         ),
+        paymentType:
+          asPaymentType(row.payment_type) ??
+          (asPaymentStatus(row.payment_status ?? payment?.status) === "Partial"
+            ? "electricity_only"
+            : "full"),
+        missingKwh: row.missing_kwh === true,
         // Don't re-link last month's Payments row after a new-month reset.
         paymentId:
           asPaymentStatus(row.payment_status) === "Unpaid" ||
@@ -1193,11 +1222,18 @@ function mapUnits(unitRows: UnitRow[], paymentRows: PaymentRow[]): DashboardUnit
             : "",
         billingPeriod:
           typeof row.billing_period === "string" ? row.billing_period.trim() : "",
+        // Fall back to the matching Paid Payments row so a null column never
+        // turns a verified payment into a false "period could not be read".
         scannedBillingPeriod:
           typeof row.scanned_billing_period === "string" &&
           row.scanned_billing_period.trim()
             ? row.scanned_billing_period.trim()
-            : null,
+            : asPaymentStatus(row.payment_status) === "Paid" &&
+                asPaymentStatus(payment?.status) === "Paid" &&
+                typeof payment?.billing_period === "string" &&
+                payment.billing_period.trim()
+              ? payment.billing_period.trim()
+              : null,
         rentPaid: moneyToInput(row.rent_paid),
         electricityPaid: moneyToInput(row.electricity_paid),
         amountPaid: moneyToInput(row.total_paid ?? row.amount_paid),
@@ -1217,7 +1253,7 @@ function statusTone(status: PaymentStatus, night = false) {
       return "bg-emerald-950/70 text-emerald-300 ring-emerald-800";
     }
     if (status === "Partial") {
-      return "bg-amber-950/70 text-amber-300 ring-amber-800";
+      return "bg-orange-950/70 text-orange-300 ring-orange-800";
     }
     return "bg-red-950/70 text-red-300 ring-red-800";
   }
@@ -1225,7 +1261,7 @@ function statusTone(status: PaymentStatus, night = false) {
     return "bg-emerald-50 text-emerald-700 ring-emerald-200";
   }
   if (status === "Partial") {
-    return "bg-yellow-50 text-yellow-800 ring-yellow-200";
+    return "bg-orange-50 text-orange-700 ring-orange-200";
   }
   return "bg-red-50 text-red-700 ring-red-200";
 }
@@ -1328,6 +1364,9 @@ function mapPaymentHistory(
       return [
         {
           id: String(row.id),
+          unitId: unitKey || null,
+          paymentType: asPaymentType(row.payment_type),
+          totalDue: historyNumber(row.total_due),
           unitName:
             unitLabels.get(unitKey) ??
             (unitKey ? `Unit ${unitKey.slice(0, 8)}` : "Unknown unit"),
@@ -1558,6 +1597,244 @@ function billingPeriodMismatchMessage(item: DashboardUnit) {
   return `Wrong billing period on receipt: Receipt says ${scanned}, but current billing period is ${active}.`;
 }
 
+const SETTINGS_TABLE = "settings";
+const SETTINGS_ROW_ID = 1;
+
+type SharedSettings = {
+  activeBillingPeriod: string | null;
+  electricityRate: number | null;
+  updatedBy: string | null;
+  updatedAt: string | null;
+};
+
+function sharedSettingsFromRow(row: Record<string, unknown>): SharedSettings {
+  const period =
+    typeof row.active_billing_period === "string" &&
+    row.active_billing_period.trim()
+      ? row.active_billing_period.trim()
+      : null;
+  const rawRate = row.electricity_rate;
+  const parsedRate =
+    rawRate === null || rawRate === undefined || rawRate === ""
+      ? null
+      : Number(rawRate);
+  return {
+    activeBillingPeriod: period,
+    electricityRate:
+      parsedRate !== null && Number.isFinite(parsedRate) && parsedRate > 0
+        ? parsedRate
+        : null,
+    updatedBy:
+      typeof row.updated_by === "string" && row.updated_by.trim()
+        ? row.updated_by.trim()
+        : null,
+    updatedAt:
+      typeof row.updated_at === "string" && row.updated_at.trim()
+        ? row.updated_at
+        : null,
+  };
+}
+
+function isMissingTableError(error: { message?: string; code?: string }) {
+  return (
+    error.code === "PGRST205" ||
+    error.code === "42P01" ||
+    /could not find the table|relation .* does not exist/i.test(
+      error.message ?? "",
+    )
+  );
+}
+
+type LiveSyncApi = {
+  onSettings: (
+    payload: RealtimePostgresChangesPayload<Record<string, unknown>>,
+  ) => void;
+  onUnit: (
+    payload: RealtimePostgresChangesPayload<Record<string, unknown>>,
+  ) => void;
+  onPayment: (
+    payload: RealtimePostgresChangesPayload<Record<string, unknown>>,
+  ) => void;
+  onExpense: (
+    payload: RealtimePostgresChangesPayload<Record<string, unknown>>,
+  ) => void;
+  resync: () => Promise<void>;
+};
+
+/** Short, role-level label for live-sync toasts ("Admin" / "Staff"). */
+function actorToastLabel(updatedBy: string | null | undefined) {
+  if (!updatedBy) {
+    return "another user";
+  }
+  const value = updatedBy.trim().toLowerCase();
+  const adminName = (DISPLAY_NAME_BY_EMAIL[ADMIN_EMAIL] ?? "").toLowerCase();
+  return value === ADMIN_EMAIL || (adminName !== "" && value === adminName)
+    ? "Admin"
+    : "Staff";
+}
+
+/** Applies a Units row from Supabase onto local state without clobbering UI-only fields. */
+function mergeUnitFromRow(
+  local: DashboardUnit | undefined,
+  row: UnitRow,
+): DashboardUnit | null {
+  const [mapped] = mapUnits([row], []);
+  if (!mapped) {
+    return null;
+  }
+  if (!local) {
+    return mapped;
+  }
+
+  const merged: DashboardUnit = {
+    ...local,
+    ...mapped,
+    paymentId: mapped.paymentStatus === "Unpaid" ? null : local.paymentId,
+    message: local.message,
+  };
+  if (!("payment_method" in row)) {
+    merged.paymentMethod = local.paymentMethod;
+  }
+  if (
+    !("scanned_billing_period" in row) ||
+    (mapped.scannedBillingPeriod === null &&
+      mapped.paymentStatus === "Paid" &&
+      local.scannedBillingPeriod)
+  ) {
+    merged.scannedBillingPeriod = local.scannedBillingPeriod;
+  }
+  if (!("payment_type" in row)) {
+    merged.paymentType = local.paymentType;
+  }
+  if (!("missing_kwh" in row)) {
+    merged.missingKwh = local.missingKwh;
+  }
+  return merged;
+}
+
+function liveUnitChanged(
+  local: DashboardUnit | undefined,
+  next: DashboardUnit,
+) {
+  if (!local) {
+    return true;
+  }
+  return (
+    local.paymentStatus !== next.paymentStatus ||
+    local.status !== next.status ||
+    local.receiptUrl !== next.receiptUrl ||
+    local.currentReading !== next.currentReading ||
+    local.amountPaid !== next.amountPaid ||
+    local.paymentType !== next.paymentType ||
+    local.balance !== next.balance
+  );
+}
+
+function asPaymentType(value: unknown): PaymentType | null {
+  return value === "full" ||
+    value === "rent_only" ||
+    value === "electricity_only"
+    ? value
+    : null;
+}
+
+/** True while a Full/Electricity receipt exists without a usable kWh reading. */
+function isMissingKwh(item: DashboardUnit) {
+  if (item.status !== "Occupied" || item.paymentStatus === "Paid") {
+    return false;
+  }
+  if (item.paymentType === "rent_only") {
+    return false;
+  }
+  if (item.currentReading.trim() !== "") {
+    return false;
+  }
+  return item.missingKwh || Boolean(item.receiptUrl);
+}
+
+type UnitFlags = {
+  partialLabel: string | null;
+  partialMessage: string | null;
+  missingKwh: boolean;
+  balDue: boolean;
+  balMessage: string | null;
+  periodError: boolean;
+  reasons: string[];
+};
+
+function WarningIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      aria-hidden="true"
+      fill="currentColor"
+      className={className ?? "h-3 w-3 shrink-0"}
+    >
+      <path
+        fillRule="evenodd"
+        d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 6a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 6zm0 9a1 1 0 100-2 1 1 0 000 2z"
+        clipRule="evenodd"
+      />
+    </svg>
+  );
+}
+
+type RemainingPayment = {
+  periodKey: string;
+  billingPeriod: string;
+  electricityDue: boolean;
+  shortfall: number;
+};
+
+function isRentOnlyRecord(record: PaymentHistoryRecord) {
+  if (record.paymentType) {
+    return record.paymentType === "rent_only";
+  }
+  return (
+    record.status === "Partial" &&
+    (record.electricityCharge == null || record.electricityCharge <= 0)
+  );
+}
+
+/** Billing periods that still owe electricity or have a peso shortfall. */
+function computeRemainingPayments(
+  records: PaymentHistoryRecord[],
+): RemainingPayment[] {
+  const groups = new Map<string, PaymentHistoryRecord[]>();
+  for (const record of records) {
+    const key = normalizeBillingPeriod(record.billingPeriod);
+    const group = groups.get(key);
+    if (group) {
+      group.push(record);
+    } else {
+      groups.set(key, [record]);
+    }
+  }
+
+  const remaining: RemainingPayment[] = [];
+  for (const [periodKey, group] of groups) {
+    if (group.some((record) => record.status === "Paid")) {
+      continue;
+    }
+    const electricityDue = group.some(isRentOnlyRecord);
+    const due = group.reduce((sum, record) => sum + (record.totalDue ?? 0), 0);
+    const paid = group.reduce((sum, record) => sum + (record.totalPaid ?? 0), 0);
+    const shortfall = Math.max(0, due - paid);
+    if (!electricityDue && shortfall < 0.01) {
+      continue;
+    }
+    remaining.push({
+      periodKey,
+      billingPeriod:
+        group.find((record) => record.billingPeriod)?.billingPeriod ??
+        "No billing period",
+      electricityDue,
+      shortfall: shortfall < 0.01 ? 0 : shortfall,
+    });
+  }
+  return remaining;
+}
+
 function getStaffMarkPaidBlockers(item: DashboardUnit): string[] {
   const blockers: string[] = [];
 
@@ -1572,6 +1849,10 @@ function getStaffMarkPaidBlockers(item: DashboardUnit): string[] {
     totalPaid <= 0
   ) {
     blockers.push("total paid");
+  }
+
+  if (item.paymentType === "rent_only") {
+    return blockers;
   }
 
   if (item.currentReading.trim() === "") {
@@ -1799,9 +2080,14 @@ function unitPatchFromExtraction(
   extraction: ReceiptExtraction,
   receiptUrl: string | null,
 ): Partial<DashboardUnit> {
+  const paymentType = asPaymentType(extraction.payment_type) ?? "full";
+  const reading = sanitizeKwhReading(
+    extraction.current_reading ?? extraction.current_kwh ?? null,
+  );
   const unitPatch: Partial<DashboardUnit> = {
-    currentReading: sanitizeKwhReading(extraction.current_kwh),
     receiptUrl,
+    paymentType,
+    missingKwh: paymentType !== "rent_only" && reading === "",
     // Keep OCR period on a draft field — never overwrite active billingPeriod.
     scannedBillingPeriod:
       typeof extraction.billing_period === "string" &&
@@ -1810,6 +2096,15 @@ function unitPatchFromExtraction(
         : null,
     message: null,
   };
+  if (reading !== "") {
+    unitPatch.currentReading = reading;
+  }
+  if (
+    extraction.payment_method === "Cash" ||
+    extraction.payment_method === "GCash"
+  ) {
+    unitPatch.paymentMethod = extraction.payment_method;
+  }
   if (typeof extraction.payment_date === "string" && extraction.payment_date) {
     unitPatch.paymentDate = extraction.payment_date;
   }
@@ -1923,9 +2218,26 @@ function unitDraftDbPayload(unit: DashboardUnit): Record<string, unknown> {
     total_paid: nullableNumberFromInput(unit.amountPaid),
     payment_method: unit.paymentMethod || null,
     scanned_billing_period: unit.scannedBillingPeriod,
+    payment_type: unit.paymentType,
+    missing_kwh: isMissingKwh(unit),
     status: unit.status,
   };
 }
+
+const OPTIONAL_UNIT_COLUMNS = [
+  "scanned_billing_period",
+  "payment_method",
+  "payment_type",
+  "missing_kwh",
+  "updated_by",
+  "updated_at",
+] as const;
+
+const OPTIONAL_PAYMENT_COLUMNS = [
+  "payment_type",
+  "updated_by",
+  "updated_at",
+] as const;
 
 function isMissingColumnError(message: string, column: string) {
   return (
@@ -1988,6 +2300,7 @@ export default function Home() {
   const [amount, setAmount] = useState("");
   const [savingExpense, setSavingExpense] = useState(false);
   const [ledger, setLedger] = useState<LedgerEntry[]>([]);
+  const [allPaymentRows, setAllPaymentRows] = useState<PaymentRow[]>([]);
   const [ledgerSearch, setLedgerSearch] = useState("");
   const [ledgerMonth, setLedgerMonth] = useState(""); // "" = All Months
   const [electricityRateInput, setElectricityRateInput] = useState("");
@@ -1999,6 +2312,32 @@ export default function Home() {
   const [periodResetChecked, setPeriodResetChecked] = useState(true);
   const [confirmingPeriodChange, setConfirmingPeriodChange] = useState(false);
   const [autoPeriodNotice, setAutoPeriodNotice] = useState<string | null>(null);
+  const [sharedBillingPeriod, setSharedBillingPeriod] = useState<string | null>(
+    null,
+  );
+  const sharedBillingPeriodRef = useRef<string | null>(null);
+  const sharedRateRef = useRef<number | null>(null);
+  const [settingsAvailable, setSettingsAvailable] = useState<boolean | null>(
+    null,
+  );
+  const [settingsHydrated, setSettingsHydrated] = useState(false);
+  const lastSettingsWriteAtRef = useRef(new Set<number>());
+  const recentLocalWritesRef = useRef(new Map<string, number>());
+  const [liveToast, setLiveToast] = useState<{
+    id: number;
+    message: string;
+  } | null>(null);
+  const liveToastTimerRef = useRef<number | null>(null);
+  const lastSettingsToastAtRef = useRef(0);
+  const lastToastedPeriodRef = useRef<string | null>(null);
+  const resyncInFlightRef = useRef(false);
+  const lastResyncAtRef = useRef(0);
+  const liveApiRef = useRef<LiveSyncApi | null>(null);
+  const expensesRef = useRef(expenses);
+  expensesRef.current = expenses;
+  const [freshScanUnitIds, setFreshScanUnitIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [themePreference, setThemePreference] =
     useState<ThemePreference>("auto");
   // Static false for prerender — real clock sync happens in useEffect only.
@@ -2091,9 +2430,22 @@ export default function Home() {
   const draftSaveQueuedIdsRef = useRef<Set<string>>(new Set());
   const savedStatusClearTimersRef = useRef<Map<string, number>>(new Map());
   /** Optional Units columns — disabled after a schema-cache miss so drafts still save. */
-  const unitsDraftColumnsRef = useRef({
+  const unitsDraftColumnsRef = useRef<
+    Record<(typeof OPTIONAL_UNIT_COLUMNS)[number], boolean>
+  >({
     scanned_billing_period: true,
     payment_method: true,
+    payment_type: true,
+    missing_kwh: true,
+    updated_by: true,
+    updated_at: true,
+  });
+  const paymentsColumnsRef = useRef<
+    Record<(typeof OPTIONAL_PAYMENT_COLUMNS)[number], boolean>
+  >({
+    payment_type: true,
+    updated_by: true,
+    updated_at: true,
   });
 
   const isAdmin = isAdminEmail(user?.email);
@@ -2528,6 +2880,9 @@ export default function Home() {
           setExpenses([]);
           setLoadError(null);
           setExpensesError(null);
+          setSharedPeriodLocal(null);
+          setSettingsAvailable(null);
+          setSettingsHydrated(false);
           setLoading(false);
           setExpensesLoading(false);
         }
@@ -2551,11 +2906,19 @@ export default function Home() {
       setExpensesLoading(true);
       setLoadError(null);
 
+      setSettingsHydrated(false);
+
       const [
+        settingsResult,
         { data: unitRows, error: unitError },
         expenseResult,
         paymentResult,
       ] = await Promise.all([
+        supabase
+          .from(SETTINGS_TABLE)
+          .select("*")
+          .eq("id", SETTINGS_ROW_ID)
+          .maybeSingle(),
         supabase.from("Units").select("*"),
         supabase.from("Expenses").select("id, description, amount, expense_date"),
         supabase
@@ -2604,18 +2967,69 @@ export default function Home() {
         return;
       }
 
+      let settingsOk = true;
+      let settingsRow: Record<string, unknown> | null = null;
+      if (settingsResult.error) {
+        if (isMissingTableError(settingsResult.error)) {
+          settingsOk = false;
+        } else {
+          console.error("Supabase Settings query failed:", settingsResult.error);
+        }
+      } else {
+        settingsRow = (settingsResult.data as Record<string, unknown> | null) ?? null;
+      }
+      setSettingsAvailable(settingsOk);
+      const sharedSettings = settingsRow
+        ? sharedSettingsFromRow(settingsRow)
+        : null;
+
       const safeUnitRows = unitRows ?? [];
       const safePaymentRows = paymentError ? [] : (paymentRows ?? []);
-      const mapped = mapUnits(safeUnitRows, safePaymentRows).sort((a, b) =>
+      const mappedFromDb = mapUnits(safeUnitRows, safePaymentRows).sort((a, b) =>
         a.label.localeCompare(b.label, undefined, { numeric: true }),
       );
+
+      // Single source of truth: the shared Settings row decides the period.
+      let sharedPeriod = sharedSettings?.activeBillingPeriod ?? null;
+      const needsPeriodBootstrap = settingsOk && !sharedPeriod;
+      if (!sharedPeriod && settingsOk) {
+        sharedPeriod =
+          mappedFromDb.find((unit) => unit.billingPeriod.trim())
+            ?.billingPeriod.trim() ?? getExpectedBillingPeriod(new Date());
+      }
+      const mapped = sharedPeriod
+        ? mappedFromDb.map((unit) =>
+            unit.billingPeriod === sharedPeriod
+              ? unit
+              : { ...unit, billingPeriod: sharedPeriod },
+          )
+        : mappedFromDb;
+      setSharedPeriodLocal(sharedPeriod);
+
       const labels = new Map(mapped.map((unit) => [unit.id, unit.label]));
       unitsRef.current = mapped;
       setUnits(mapped);
       setLedger(paymentsToLedger(safePaymentRows, labels));
+      setAllPaymentRows(safePaymentRows);
 
-      // Prefer Supabase Units.electricity_rate on every login / account switch.
-      const rateMeta = rateMetaFromUnitRows(safeUnitRows);
+      // Prefer the shared Settings rate, then Units.electricity_rate.
+      const unitRateMeta = rateMetaFromUnitRows(safeUnitRows);
+      const rateMeta: ElectricityRateMeta = {
+        rate: sharedSettings?.electricityRate ?? unitRateMeta.rate,
+        updatedBy: unitRateMeta.updatedBy ?? sharedSettings?.updatedBy ?? null,
+        updatedAt: unitRateMeta.updatedAt ?? sharedSettings?.updatedAt ?? null,
+      };
+      sharedRateRef.current = rateMeta.rate;
+
+      if (settingsOk && (!settingsRow || needsPeriodBootstrap)) {
+        void writeSharedSettings({
+          active_billing_period: sharedPeriod,
+          ...(!settingsRow && rateMeta.rate != null
+            ? { electricity_rate: rateMeta.rate }
+            : {}),
+        });
+      }
+      setSettingsHydrated(true);
       if (rateMeta.rate != null) {
         applyElectricityRateMeta(rateMeta, { showNotice: true });
       } else if (rateMeta.updatedAt) {
@@ -2666,6 +3080,7 @@ export default function Home() {
   useEffect(() => {
     if (
       loading ||
+      !settingsHydrated ||
       !sessionUserId ||
       units.length === 0 ||
       hasAutoAdjustedRef.current ||
@@ -2679,7 +3094,8 @@ export default function Home() {
     // Date read stays inside this effect only (hydration / prerender safe).
     const expectedPeriod = getExpectedBillingPeriod(new Date());
     const storedPeriod =
-      units.find((unit) => unit.billingPeriod.trim())?.billingPeriod.trim() ??
+      sharedBillingPeriodRef.current?.trim() ||
+      units.find((unit) => unit.billingPeriod.trim())?.billingPeriod.trim() ||
       "";
 
     if (!isPeriodBehind(storedPeriod, expectedPeriod)) {
@@ -2693,16 +3109,29 @@ export default function Home() {
     void (async () => {
       // Re-check against latest units in case another pass already rolled.
       const latestStored =
+        sharedBillingPeriodRef.current?.trim() ||
         unitsRef.current
           .find((unit) => unit.billingPeriod.trim())
-          ?.billingPeriod.trim() ?? "";
+          ?.billingPeriod.trim() ||
+        "";
       if (!isPeriodBehind(latestStored, expectedPeriod)) {
         return;
       }
 
       setStartingNewMonth(true);
       try {
-        await applyBillingPeriodRollover(expectedPeriod);
+        const claim = await claimAutoRollover(
+          sharedBillingPeriodRef.current?.trim() ?? "",
+          expectedPeriod,
+        );
+        if (claim === "lost") {
+          // Another device already rolled the period — adopt it instead.
+          await liveApiRef.current?.resync();
+          return;
+        }
+        await applyBillingPeriodRollover(expectedPeriod, {
+          skipSettingsWrite: claim === "claimed",
+        });
         if (!cancelled) {
           setAutoPeriodNotice(
             `Billing period automatically updated to ${expectedPeriod} (10th of the month).`,
@@ -2724,63 +3153,551 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- run once after units load; refs guard re-entry
   }, [
     loading,
+    settingsHydrated,
     sessionUserId,
     units,
     startingNewMonth,
     confirmingPeriodChange,
   ]);
 
-  useEffect(() => {
-    if (!supabase || !sessionUserId) {
+  function showLiveToast(message: string, options?: { settings?: boolean }) {
+    if (options?.settings) {
+      lastSettingsToastAtRef.current = Date.now();
+    }
+    setLiveToast({ id: Date.now(), message });
+    if (liveToastTimerRef.current !== null) {
+      window.clearTimeout(liveToastTimerRef.current);
+    }
+    liveToastTimerRef.current = window.setTimeout(() => {
+      setLiveToast(null);
+      liveToastTimerRef.current = null;
+    }, 4200);
+  }
+
+  function markLocalWrite(key: string) {
+    recentLocalWritesRef.current.set(key, Date.now());
+  }
+
+  function isRecentLocalWrite(key: string) {
+    const at = recentLocalWritesRef.current.get(key);
+    return at !== undefined && Date.now() - at < 4000;
+  }
+
+  function noteSettingsWrite(stamp: string) {
+    const at = Date.parse(stamp);
+    if (Number.isFinite(at)) {
+      lastSettingsWriteAtRef.current.add(at);
+    }
+  }
+
+  function isOwnSettingsStamp(stamp: string | null) {
+    if (!stamp) {
+      return false;
+    }
+    const at = Date.parse(stamp);
+    return Number.isFinite(at) && lastSettingsWriteAtRef.current.has(at);
+  }
+
+  function setSharedPeriodLocal(period: string | null) {
+    sharedBillingPeriodRef.current = period;
+    setSharedBillingPeriod(period);
+  }
+
+  /** Upserts the single shared settings row (id = 1). */
+  async function writeSharedSettings(
+    patch: {
+      active_billing_period?: string | null;
+      electricity_rate?: number | null;
+    },
+    stamp: string = new Date().toISOString(),
+  ) {
+    if (!supabase || settingsAvailable === false) {
+      return false;
+    }
+
+    if ("electricity_rate" in patch) {
+      sharedRateRef.current = patch.electricity_rate ?? null;
+    }
+    noteSettingsWrite(stamp);
+
+    const { error } = await supabase.from(SETTINGS_TABLE).upsert(
+      {
+        id: SETTINGS_ROW_ID,
+        ...patch,
+        updated_by: receivedByFromUser(user),
+        updated_at: stamp,
+      },
+      { onConflict: "id" },
+    );
+
+    if (error) {
+      if (isMissingTableError(error)) {
+        setSettingsAvailable(false);
+      } else {
+        console.error("[settings] write failed:", error.message);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  /** Compare-and-set so only one device performs the automatic rollover. */
+  async function claimAutoRollover(
+    from: string,
+    to: string,
+  ): Promise<"claimed" | "lost" | "unavailable"> {
+    if (!supabase || settingsAvailable !== true) {
+      return "unavailable";
+    }
+
+    const stamp = new Date().toISOString();
+    noteSettingsWrite(stamp);
+    let query = supabase
+      .from(SETTINGS_TABLE)
+      .update({
+        active_billing_period: to,
+        updated_by: receivedByFromUser(user),
+        updated_at: stamp,
+      })
+      .eq("id", SETTINGS_ROW_ID);
+    query = from
+      ? query.eq("active_billing_period", from)
+      : query.is("active_billing_period", null);
+
+    const { data, error } = await query.select("id");
+    if (error) {
+      if (isMissingTableError(error)) {
+        setSettingsAvailable(false);
+      }
+      return "unavailable";
+    }
+    return (data?.length ?? 0) > 0 ? "claimed" : "lost";
+  }
+
+  function applySharedSettings(
+    settings: SharedSettings,
+    options: { announce: boolean },
+  ) {
+    const mine = isOwnSettingsStamp(settings.updatedAt);
+    const announce = options.announce && !mine;
+
+    const period = settings.activeBillingPeriod;
+    if (period && period !== sharedBillingPeriodRef.current) {
+      setSharedPeriodLocal(period);
+      setUnits((current) => {
+        if (current.every((unit) => unit.billingPeriod === period)) {
+          return current;
+        }
+        return current.map((unit) =>
+          unit.billingPeriod === period ? unit : { ...unit, billingPeriod: period },
+        );
+      });
+      if (announce && lastToastedPeriodRef.current !== period) {
+        lastToastedPeriodRef.current = period;
+        showLiveToast(`Billing period updated to ${period}`, {
+          settings: true,
+        });
+      }
+    }
+
+    if (settings.electricityRate !== sharedRateRef.current) {
+      sharedRateRef.current = settings.electricityRate;
+      applyElectricityRateMeta(
+        {
+          rate: settings.electricityRate,
+          updatedBy: settings.updatedBy,
+          updatedAt: settings.updatedAt,
+        },
+        { showNotice: announce },
+      );
+      if (announce && settings.electricityRate !== null) {
+        lastSettingsToastAtRef.current = Date.now();
+      }
+    }
+  }
+
+  function sortUnitsByLabel(rows: DashboardUnit[]) {
+    return [...rows].sort((a, b) =>
+      a.label.localeCompare(b.label, undefined, { numeric: true }),
+    );
+  }
+
+  function handleSettingsChange(
+    payload: RealtimePostgresChangesPayload<Record<string, unknown>>,
+  ) {
+    if (payload.eventType === "DELETE") {
+      return;
+    }
+    const settings = sharedSettingsFromRow(
+      payload.new as Record<string, unknown>,
+    );
+    if (isOwnSettingsStamp(settings.updatedAt)) {
+      return;
+    }
+    applySharedSettings(settings, { announce: true });
+  }
+
+  function handleUnitChange(
+    payload: RealtimePostgresChangesPayload<Record<string, unknown>>,
+  ) {
+    if (payload.eventType === "DELETE") {
+      const removedId = String((payload.old as UnitRow)?.id ?? "");
+      if (removedId) {
+        setUnits((current) => current.filter((unit) => unit.id !== removedId));
+      }
       return;
     }
 
-    const channel = supabase
-      .channel("electricity-rate-changes")
+    const row = payload.new as UnitRow;
+    if (row.id === undefined || row.id === null) {
+      return;
+    }
+    const id = String(row.id);
+
+    if (settingsAvailable === false && payload.eventType === "UPDATE") {
+      const previous = payload.old as UnitRow;
+      const nextUpdatedAt =
+        typeof row.electricity_rate_updated_at === "string"
+          ? row.electricity_rate_updated_at
+          : null;
+      if (
+        nextUpdatedAt &&
+        previous?.electricity_rate_updated_at !== nextUpdatedAt &&
+        lastRateUpdatedAtRef.current !== nextUpdatedAt
+      ) {
+        applyElectricityRateMeta(rateMetaFromUnitRows([row]), {
+          showNotice: true,
+        });
+      }
+    }
+
+    if (
+      draftSaveQueuedIdsRef.current.has(id) ||
+      draftSaveInFlightRef.current.has(id)
+    ) {
+      return;
+    }
+
+    const local = unitsRef.current.find((unit) => unit.id === id);
+    let merged = mergeUnitFromRow(local, row);
+    if (!merged) {
+      return;
+    }
+    const shared = sharedBillingPeriodRef.current;
+    if (shared && merged.billingPeriod !== shared) {
+      merged = { ...merged, billingPeriod: shared };
+    }
+    const nextUnit = merged;
+
+    setUnits((current) => {
+      const exists = current.some((unit) => unit.id === id);
+      const next = exists
+        ? current.map((unit) => (unit.id === id ? nextUnit : unit))
+        : sortUnitsByLabel([...current, nextUnit]);
+      return next;
+    });
+
+    const updatedBy =
+      typeof row.updated_by === "string" && row.updated_by.trim()
+        ? row.updated_by.trim()
+        : null;
+    const own = isRecentLocalWrite(id);
+
+    if (settingsAvailable === false && local && nextUnit.billingPeriod) {
+      if (
+        local.billingPeriod !== nextUnit.billingPeriod &&
+        !own &&
+        lastToastedPeriodRef.current !== nextUnit.billingPeriod
+      ) {
+        lastToastedPeriodRef.current = nextUnit.billingPeriod;
+        showLiveToast(`Billing period updated to ${nextUnit.billingPeriod}`, {
+          settings: true,
+        });
+        return;
+      }
+    }
+
+    if (
+      !own &&
+      liveUnitChanged(local, nextUnit) &&
+      Date.now() - lastSettingsToastAtRef.current > 6000
+    ) {
+      showLiveToast(
+        local
+          ? `${nextUnit.label} updated by ${actorToastLabel(updatedBy)}`
+          : `${nextUnit.label} added by ${actorToastLabel(updatedBy)}`,
+      );
+    }
+  }
+
+  function handlePaymentChange(
+    payload: RealtimePostgresChangesPayload<Record<string, unknown>>,
+  ) {
+    if (payload.eventType === "DELETE") {
+      const removedId = String((payload.old as PaymentRow)?.id ?? "");
+      if (removedId) {
+        syncSharedPaymentDelete(removedId);
+      }
+      return;
+    }
+
+    const row = payload.new as PaymentRow;
+    if (row.id === undefined || row.id === null) {
+      return;
+    }
+    syncSharedPaymentUpdate(row);
+
+    const author =
+      typeof row.updated_by === "string" && row.updated_by.trim()
+        ? row.updated_by.trim()
+        : typeof row.received_by === "string" && row.received_by.trim()
+          ? row.received_by.trim()
+          : null;
+    const unitId =
+      row.unit_id !== undefined && row.unit_id !== null
+        ? String(row.unit_id)
+        : null;
+    if (
+      isRecentLocalWrite(`payment:${String(row.id)}`) ||
+      (unitId !== null && isRecentLocalWrite(unitId))
+    ) {
+      return;
+    }
+    if (Date.now() - lastSettingsToastAtRef.current <= 6000) {
+      return;
+    }
+    const label =
+      unitsRef.current.find((unit) => unit.id === unitId)?.label ?? "Payment";
+    showLiveToast(
+      payload.eventType === "INSERT"
+        ? `${label} payment recorded by ${actorToastLabel(author)}`
+        : `${label} payment updated by ${actorToastLabel(author)}`,
+    );
+  }
+
+  function handleExpenseChange(
+    payload: RealtimePostgresChangesPayload<Record<string, unknown>>,
+  ) {
+    if (payload.eventType === "DELETE") {
+      const removedId = String((payload.old as Record<string, unknown>)?.id ?? "");
+      if (removedId) {
+        setExpenses((current) =>
+          current.filter((expense) => expense.id !== removedId),
+        );
+      }
+      return;
+    }
+
+    const expense = mapExpense(payload.new as Record<string, unknown>);
+    if (!expense) {
+      return;
+    }
+    const known = expensesRef.current.some((item) => item.id === expense.id);
+    setExpenses((current) =>
+      current.some((item) => item.id === expense.id)
+        ? current.map((item) => (item.id === expense.id ? expense : item))
+        : [expense, ...current],
+    );
+    if (!known && !isRecentLocalWrite("expenses")) {
+      showLiveToast(`Expense added: ${expense.description}`);
+    }
+  }
+
+  /** Quietly re-fetches shared data after the app returns to the foreground. */
+  async function silentResync() {
+    if (!supabase || !sessionUserId) {
+      return;
+    }
+    if (resyncInFlightRef.current) {
+      return;
+    }
+    if (Date.now() - lastResyncAtRef.current < 1500) {
+      return;
+    }
+
+    resyncInFlightRef.current = true;
+    const client = supabase;
+    try {
+      const [settingsResult, unitResult, paymentResult, expenseResult] =
+        await Promise.all([
+          settingsAvailable === false
+            ? Promise.resolve(null)
+            : client
+                .from(SETTINGS_TABLE)
+                .select("*")
+                .eq("id", SETTINGS_ROW_ID)
+                .maybeSingle(),
+          client.from("Units").select("*"),
+          client
+            .from("Payments")
+            .select("*")
+            .order("payment_date", { ascending: false, nullsFirst: false })
+            .order("created_at", { ascending: false }),
+          client.from("Expenses").select("id, description, amount, expense_date"),
+        ]);
+
+      if (settingsResult) {
+        if (settingsResult.error) {
+          if (isMissingTableError(settingsResult.error)) {
+            setSettingsAvailable(false);
+          }
+        } else if (settingsResult.data) {
+          applySharedSettings(
+            sharedSettingsFromRow(settingsResult.data as Record<string, unknown>),
+            { announce: true },
+          );
+        }
+      }
+
+      if (!unitResult.error && unitResult.data) {
+        const shared = sharedBillingPeriodRef.current;
+        const incoming = unitResult.data as UnitRow[];
+        const incomingIds = new Set(incoming.map((row) => String(row.id)));
+        const current = unitsRef.current;
+        const merged: DashboardUnit[] = [];
+
+        for (const row of incoming) {
+          const id = String(row.id);
+          const local = current.find((unit) => unit.id === id);
+          if (
+            local &&
+            (draftSaveQueuedIdsRef.current.has(id) ||
+              draftSaveInFlightRef.current.has(id))
+          ) {
+            merged.push(local);
+            continue;
+          }
+          const next = mergeUnitFromRow(local, row);
+          if (next) {
+            merged.push(
+              shared && next.billingPeriod !== shared
+                ? { ...next, billingPeriod: shared }
+                : next,
+            );
+          }
+        }
+        for (const local of current) {
+          if (
+            !incomingIds.has(local.id) &&
+            (draftSaveQueuedIdsRef.current.has(local.id) ||
+              draftSaveInFlightRef.current.has(local.id))
+          ) {
+            merged.push(local);
+          }
+        }
+        setUnits(sortUnitsByLabel(merged));
+      }
+
+      if (!paymentResult.error && paymentResult.data) {
+        const rows = paymentResult.data as PaymentRow[];
+        setAllPaymentRows(rows);
+        const labels = new Map(
+          unitsRef.current.map((unit) => [unit.id, unit.label]),
+        );
+        setLedger(paymentsToLedger(rows, labels));
+      }
+
+      if (!expenseResult.error && expenseResult.data) {
+        setExpenses(
+          (expenseResult.data as Record<string, unknown>[])
+            .map(mapExpense)
+            .filter((expense): expense is Expense => expense !== null)
+            .sort((a, b) => b.expenseDate.localeCompare(a.expenseDate)),
+        );
+      }
+    } catch (error) {
+      console.warn("[live-sync] resync failed:", error);
+    } finally {
+      resyncInFlightRef.current = false;
+      lastResyncAtRef.current = Date.now();
+    }
+  }
+
+  useEffect(() => {
+    liveApiRef.current = {
+      onSettings: handleSettingsChange,
+      onUnit: handleUnitChange,
+      onPayment: handlePaymentChange,
+      onExpense: handleExpenseChange,
+      resync: silentResync,
+    };
+  });
+
+  useEffect(() => {
+    return () => {
+      if (liveToastTimerRef.current !== null) {
+        window.clearTimeout(liveToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!supabase || !sessionUserId || settingsAvailable === null) {
+      return;
+    }
+
+    const client = supabase;
+    let subscribedOnce = false;
+    let channel = client
+      .channel("rental-live-sync")
       .on(
         "postgres_changes",
-        {
-          event: "UPDATE",
-          schema: "public",
-          table: "Units",
-        },
-        (payload) => {
-          const next = payload.new as UnitRow;
-          const prev = payload.old as UnitRow | undefined;
-          const nextUpdatedAt =
-            typeof next.electricity_rate_updated_at === "string"
-              ? next.electricity_rate_updated_at
-              : null;
-          const prevUpdatedAt =
-            typeof prev?.electricity_rate_updated_at === "string"
-              ? prev.electricity_rate_updated_at
-              : null;
-          const nextRate = next.electricity_rate;
-          const prevRate = prev?.electricity_rate;
-
-          const rateChanged =
-            nextRate !== prevRate || nextUpdatedAt !== prevUpdatedAt;
-          if (!rateChanged) {
-            return;
-          }
-
-          if (
-            nextUpdatedAt &&
-            lastRateUpdatedAtRef.current === nextUpdatedAt
-          ) {
-            // Already applied from local save / prior event for this stamp.
-            return;
-          }
-
-          applyElectricityRateMeta(rateMetaFromUnitRows([next]), {
-            showNotice: true,
-          });
-        },
+        { event: "*", schema: "public", table: "Units" },
+        (payload) => liveApiRef.current?.onUnit(payload),
       )
-      .subscribe();
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "Payments" },
+        (payload) => liveApiRef.current?.onPayment(payload),
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "Expenses" },
+        (payload) => liveApiRef.current?.onExpense(payload),
+      );
+
+    if (settingsAvailable) {
+      channel = channel.on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: SETTINGS_TABLE },
+        (payload) => liveApiRef.current?.onSettings(payload),
+      );
+    }
+
+    channel.subscribe((status) => {
+      if (status === "SUBSCRIBED") {
+        if (subscribedOnce) {
+          void liveApiRef.current?.resync();
+        }
+        subscribedOnce = true;
+      }
+    });
 
     return () => {
-      void supabase.removeChannel(channel);
+      void client.removeChannel(channel);
+    };
+  }, [sessionUserId, settingsAvailable]);
+
+  useEffect(() => {
+    if (!sessionUserId) {
+      return;
+    }
+
+    function resyncIfVisible() {
+      if (document.visibilityState === "visible") {
+        void liveApiRef.current?.resync();
+      }
+    }
+
+    document.addEventListener("visibilitychange", resyncIfVisible);
+    window.addEventListener("focus", resyncIfVisible);
+    window.addEventListener("pageshow", resyncIfVisible);
+    window.addEventListener("online", resyncIfVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", resyncIfVisible);
+      window.removeEventListener("focus", resyncIfVisible);
+      window.removeEventListener("pageshow", resyncIfVisible);
+      window.removeEventListener("online", resyncIfVisible);
     };
   }, [sessionUserId]);
 
@@ -2897,23 +3814,22 @@ export default function Home() {
       return;
     }
 
+    const updatedAt = new Date().toISOString();
+    const updatedBy = user?.email ?? null;
+    lastRateUpdatedAtRef.current = updatedAt;
+
+    await writeSharedSettings({ electricity_rate: rate }, updatedAt);
+
     const ids = unitsRef.current.map((unit) => unit.id);
     if (ids.length === 0) {
       return;
     }
 
-    const updatedAt = new Date().toISOString();
-    const updatedBy = user?.email ?? null;
-    lastRateUpdatedAtRef.current = updatedAt;
-
-    const { error } = await supabase
-      .from("Units")
-      .update({
-        electricity_rate: rate,
-        electricity_rate_updated_by: updatedBy,
-        electricity_rate_updated_at: updatedAt,
-      })
-      .in("id", ids);
+    const error = await updateUnitRow(ids, {
+      electricity_rate: rate,
+      electricity_rate_updated_by: updatedBy,
+      electricity_rate_updated_at: updatedAt,
+    });
 
     if (error) {
       console.error("Failed to save electricity rate:", error);
@@ -2979,13 +3895,6 @@ export default function Home() {
     setElectricityRateInput("");
     clearStoredElectricityRate();
     await writeElectricityRateToUnits(null);
-  }
-
-  function changeBillingPeriod(item: DashboardUnit, next: string) {
-    if (!isAdmin) {
-      return;
-    }
-    editUnitDraftField(item.id, { billingPeriod: next });
   }
 
   async function signIn(event: FormEvent<HTMLFormElement>) {
@@ -3054,6 +3963,7 @@ export default function Home() {
 
     setSavingExpense(true);
     setExpensesError(null);
+    markLocalWrite("expenses");
 
     const { data, error } = await supabase
       .from("Expenses")
@@ -3075,7 +3985,11 @@ export default function Home() {
 
     const expense = mapExpense(data);
     if (expense) {
-      setExpenses((current) => [expense, ...current]);
+      setExpenses((current) =>
+        current.some((item) => item.id === expense.id)
+          ? current
+          : [expense, ...current],
+      );
     }
     setDescription("");
     setAmount("");
@@ -3129,6 +4043,67 @@ export default function Home() {
     }
   }
 
+  /** Updates Units row(s), dropping optional columns this project's schema lacks. */
+  async function updateUnitRow(
+    unitIdOrIds: string | string[],
+    payload: Record<string, unknown>,
+  ): Promise<{ message: string } | null> {
+    if (!supabase) {
+      return { message: "Supabase is not configured." };
+    }
+
+    const ids = Array.isArray(unitIdOrIds) ? unitIdOrIds : [unitIdOrIds];
+    if (ids.length === 0) {
+      return null;
+    }
+    for (const id of ids) {
+      markLocalWrite(id);
+    }
+
+    const body = { ...payload };
+    if (!("updated_by" in body)) {
+      body.updated_by = receivedByFromUser(user);
+    }
+    if (!("updated_at" in body)) {
+      body.updated_at = new Date().toISOString();
+    }
+    for (const column of OPTIONAL_UNIT_COLUMNS) {
+      if (!unitsDraftColumnsRef.current[column]) {
+        delete body[column];
+      }
+    }
+
+    const run = () => {
+      const query = supabase.from("Units").update(body);
+      return Array.isArray(unitIdOrIds)
+        ? query.in("id", unitIdOrIds)
+        : query.eq("id", unitIdOrIds);
+    };
+
+    let { error } = await run();
+
+    for (
+      let attempt = 0;
+      attempt < OPTIONAL_UNIT_COLUMNS.length && error;
+      attempt += 1
+    ) {
+      let stripped = false;
+      for (const column of OPTIONAL_UNIT_COLUMNS) {
+        if (column in body && isMissingColumnError(error.message, column)) {
+          unitsDraftColumnsRef.current[column] = false;
+          delete body[column];
+          stripped = true;
+        }
+      }
+      if (!stripped) {
+        break;
+      }
+      ({ error } = await run());
+    }
+
+    return error ? { message: error.message } : null;
+  }
+
   async function persistUnitDraftNow(unitId: string) {
     if (!supabase) {
       setUnitSaveStatus(unitId, "error");
@@ -3142,46 +4117,7 @@ export default function Home() {
 
     setUnitSaveStatus(unitId, "saving");
 
-    const payload = unitDraftDbPayload(unit);
-    if (!unitsDraftColumnsRef.current.scanned_billing_period) {
-      delete payload.scanned_billing_period;
-    }
-    if (!unitsDraftColumnsRef.current.payment_method) {
-      delete payload.payment_method;
-    }
-
-    let { error } = await supabase
-      .from("Units")
-      .update(payload)
-      .eq("id", unitId);
-
-    // Drop optional columns that are not in this project's Units schema, then retry.
-    for (let attempt = 0; attempt < 2 && error; attempt += 1) {
-      let stripped = false;
-      if (
-        unitsDraftColumnsRef.current.scanned_billing_period &&
-        isMissingColumnError(error.message, "scanned_billing_period")
-      ) {
-        unitsDraftColumnsRef.current.scanned_billing_period = false;
-        delete payload.scanned_billing_period;
-        stripped = true;
-      }
-      if (
-        unitsDraftColumnsRef.current.payment_method &&
-        isMissingColumnError(error.message, "payment_method")
-      ) {
-        unitsDraftColumnsRef.current.payment_method = false;
-        delete payload.payment_method;
-        stripped = true;
-      }
-      if (!stripped) {
-        break;
-      }
-      ({ error } = await supabase
-        .from("Units")
-        .update(payload)
-        .eq("id", unitId));
-    }
+    const error = await updateUnitRow(unitId, unitDraftDbPayload(unit));
 
     if (error) {
       console.error("Unit draft save failed:", error);
@@ -3242,7 +4178,15 @@ export default function Home() {
     patch: Partial<DashboardUnit>,
     options?: { immediate?: boolean },
   ) {
-    patchUnit(unitId, { ...patch, message: null });
+    const resolvedMissingKwh =
+      (typeof patch.currentReading === "string" &&
+        patch.currentReading.trim() !== "") ||
+      patch.paymentType === "rent_only";
+    patchUnit(unitId, {
+      ...patch,
+      ...(resolvedMissingKwh ? { missingKwh: false } : {}),
+      message: null,
+    });
     if (options?.immediate) {
       void flushUnitDraftSave(unitId);
       return;
@@ -3273,10 +4217,7 @@ export default function Home() {
     const previousBalance = item.balance;
     patchUnit(item.id, { balance: 0, message: null });
 
-    const { error } = await supabase
-      .from("Units")
-      .update({ balance: 0 })
-      .eq("id", item.id);
+    const error = await updateUnitRow(item.id, { balance: 0 });
 
     if (error) {
       patchUnit(item.id, {
@@ -3304,10 +4245,7 @@ export default function Home() {
     }
 
     setUnitSaveStatus(item.id, "saving");
-    const { error } = await supabase
-      .from("Units")
-      .update({ status })
-      .eq("id", item.id);
+    const error = await updateUnitRow(item.id, { status });
 
     if (error) {
       setUnitSaveStatus(item.id, "error");
@@ -3330,10 +4268,9 @@ export default function Home() {
     }
 
     // Keep an existing ledger payment method in sync when already linked.
-    const { error } = await supabase
-      .from("Payments")
-      .update({ payment_method: paymentMethod })
-      .eq("id", item.paymentId);
+    const { error } = await updatePaymentRow(item.paymentId, {
+      payment_method: paymentMethod,
+    });
 
     if (error) {
       patchUnit(item.id, { message: formatAlert(error.message) });
@@ -3343,8 +4280,211 @@ export default function Home() {
   const activeBillingPeriod = useMemo(() => {
     const fromUnits = units.find((unit) => unit.billingPeriod.trim())
       ?.billingPeriod;
-    return fromUnits?.trim() || billingPeriodPlaceholder;
-  }, [billingPeriodPlaceholder, units]);
+    return (
+      sharedBillingPeriod?.trim() || fromUnits?.trim() || billingPeriodPlaceholder
+    );
+  }, [billingPeriodPlaceholder, sharedBillingPeriod, units]);
+
+  const remainingByUnit = useMemo(() => {
+    const byUnit = new Map<string, PaymentHistoryRecord[]>();
+    for (const record of mapPaymentHistory(allPaymentRows, new Map())) {
+      if (!record.unitId) {
+        continue;
+      }
+      const list = byUnit.get(record.unitId);
+      if (list) {
+        list.push(record);
+      } else {
+        byUnit.set(record.unitId, [record]);
+      }
+    }
+
+    const remaining = new Map<string, RemainingPayment[]>();
+    for (const [unitId, records] of byUnit) {
+      const entries = computeRemainingPayments(records);
+      if (entries.length > 0) {
+        remaining.set(unitId, entries);
+      }
+    }
+    return remaining;
+  }, [allPaymentRows]);
+
+  /** Units whose Paid status is backed by a Paid Payments row for their billing period. */
+  const verifiedPaidUnitIds = useMemo(() => {
+    const activeKey = normalizeBillingPeriod(activeBillingPeriod);
+    const paidPeriodsByUnit = new Map<string, Set<string>>();
+    for (const row of allPaymentRows) {
+      const rawUnitId = row.unit_id ?? row.unitId;
+      if (rawUnitId === undefined || rawUnitId === null) {
+        continue;
+      }
+      if (asPaymentStatus(row.status) !== "Paid") {
+        continue;
+      }
+      const key = String(rawUnitId);
+      const periods = paidPeriodsByUnit.get(key) ?? new Set<string>();
+      periods.add(
+        normalizeBillingPeriod(
+          typeof row.billing_period === "string" ? row.billing_period : "",
+        ),
+      );
+      paidPeriodsByUnit.set(key, periods);
+    }
+
+    const verified = new Set<string>();
+    for (const unit of units) {
+      if (unit.paymentStatus !== "Paid") {
+        continue;
+      }
+      const periods = paidPeriodsByUnit.get(unit.id);
+      if (!periods) {
+        continue;
+      }
+      const unitKey = normalizeBillingPeriod(unit.billingPeriod) || activeKey;
+      if (periods.has(unitKey) || periods.has("")) {
+        verified.add(unit.id);
+      }
+    }
+    return verified;
+  }, [activeBillingPeriod, allPaymentRows, units]);
+
+  /** A real period error: ignores verified-Paid units unless a new receipt was just scanned. */
+  function hasPeriodError(item: DashboardUnit) {
+    if (!hasBillingPeriodMismatch(item)) {
+      return false;
+    }
+    return !verifiedPaidUnitIds.has(item.id) || freshScanUnitIds.has(item.id);
+  }
+
+  function markFreshScan(unitId: string) {
+    setFreshScanUnitIds((current) => {
+      if (current.has(unitId)) {
+        return current;
+      }
+      const next = new Set(current);
+      next.add(unitId);
+      return next;
+    });
+  }
+
+  function clearFreshScan(unitId: string) {
+    setFreshScanUnitIds((current) => {
+      if (!current.has(unitId)) {
+        return current;
+      }
+      const next = new Set(current);
+      next.delete(unitId);
+      return next;
+    });
+  }
+
+  function badgeStatusFor(item: DashboardUnit): PaymentStatus {
+    return item.paymentStatus === "Paid" &&
+      unitFlagsById.get(item.id)?.periodError
+      ? "Unpaid"
+      : item.paymentStatus;
+  }
+
+  function badgeLabelFor(item: DashboardUnit): string | undefined {
+    const flags = unitFlagsById.get(item.id);
+    if (flags?.periodError && item.paymentStatus === "Paid") {
+      return "Period Error";
+    }
+    return flags?.partialLabel ?? undefined;
+  }
+
+  const unitFlagsById = useMemo(() => {
+    const flagsById = new Map<string, UnitFlags>();
+    const activeKey = normalizeBillingPeriod(activeBillingPeriod);
+
+    for (const unit of units) {
+      const entries = remainingByUnit.get(unit.id) ?? [];
+      const unitKey = normalizeBillingPeriod(unit.billingPeriod) || activeKey;
+      const currentEntries = entries.filter(
+        (entry) => entry.periodKey === unitKey || entry.periodKey === "",
+      );
+      const priorEntries = entries.filter(
+        (entry) => entry.periodKey !== "" && entry.periodKey !== unitKey,
+      );
+
+      let partialLabel: string | null = null;
+      let partialMessage: string | null = null;
+      if (unit.paymentStatus === "Partial") {
+        const shortfall = currentEntries.reduce(
+          (sum, entry) => sum + entry.shortfall,
+          0,
+        );
+        if (shortfall > 0) {
+          partialLabel = `Partial · ${formatMaybePeso(shortfall)} Due`;
+          partialMessage = `Partial payment: ${formatMaybePeso(shortfall)} is still due for this billing period. Record the remaining payment`;
+        } else {
+          partialLabel = "Partial · Elect Due";
+          partialMessage =
+            "Rent was paid but electricity is still due. Choose Electricity Only, enter the kWh reading, and mark as paid";
+        }
+      }
+
+      const occupied = unit.status === "Occupied";
+      const missingKwh = occupied && isMissingKwh(unit);
+      const balDue = occupied && (priorEntries.length > 0 || unit.balance > 0);
+      let balMessage: string | null = null;
+      if (balDue) {
+        const priorPeriods = priorEntries
+          .map((entry) => entry.billingPeriod)
+          .join(", ");
+        balMessage =
+          priorEntries.length > 0
+            ? `Unresolved balance from a previous billing period (${priorPeriods}). Open History to see Remaining Payments Needed`
+            : `Carried-over balance of ${formatMaybePeso(unit.balance)} from a previous billing period`;
+      }
+
+      const periodError =
+        hasBillingPeriodMismatch(unit) &&
+        (!verifiedPaidUnitIds.has(unit.id) || freshScanUnitIds.has(unit.id));
+
+      const reasons: string[] = [];
+      if (periodError) {
+        reasons.push("Period Error");
+      }
+      if (occupied && partialLabel) {
+        reasons.push("Partial");
+      }
+      if (missingKwh) {
+        reasons.push("Missing kWh");
+      }
+      if (balDue) {
+        reasons.push("Bal Due");
+      }
+
+      flagsById.set(unit.id, {
+        partialLabel,
+        partialMessage,
+        missingKwh,
+        balDue,
+        balMessage,
+        periodError,
+        reasons,
+      });
+    }
+
+    return flagsById;
+  }, [
+    activeBillingPeriod,
+    freshScanUnitIds,
+    remainingByUnit,
+    units,
+    verifiedPaidUnitIds,
+  ]);
+
+  const needsActionUnits = useMemo(
+    () =>
+      units
+        .filter((unit) => (unitFlagsById.get(unit.id)?.reasons.length ?? 0) > 0)
+        .sort((a, b) =>
+          a.label.localeCompare(b.label, undefined, { numeric: true }),
+        ),
+    [unitFlagsById, units],
+  );
 
   const monthlyPeriodProgress = useMemo(() => {
     const period = activeBillingPeriod.trim();
@@ -3425,20 +4565,20 @@ export default function Home() {
     setUnits(updated);
     unitsRef.current = updated;
     setBillingPeriodPlaceholder(nextPeriod);
+    setSharedPeriodLocal(nextPeriod);
 
     if (!supabase) {
       return;
     }
+
+    await writeSharedSettings({ active_billing_period: nextPeriod });
 
     const ids = updated.map((unit) => unit.id);
     if (ids.length === 0) {
       return;
     }
 
-    const { error } = await supabase
-      .from("Units")
-      .update({ billing_period: nextPeriod })
-      .in("id", ids);
+    const error = await updateUnitRow(ids, { billing_period: nextPeriod });
 
     if (error) {
       announceWarning();
@@ -3446,12 +4586,19 @@ export default function Home() {
     }
   }
 
-  async function applyBillingPeriodRollover(nextPeriod: string) {
+  async function applyBillingPeriodRollover(
+    nextPeriod: string,
+    options?: { skipSettingsWrite?: boolean },
+  ) {
     // Start New Month / auto 10th-of-month rollover:
     // - NEVER call supabase.storage.from(...).remove(...)
     // - NEVER delete or alter historical Payments rows
     // Only clear active Units draft fields so ledger receipt photos stay intact.
     const before = unitsRef.current;
+    setSharedPeriodLocal(nextPeriod);
+    if (!options?.skipSettingsWrite) {
+      await writeSharedSettings({ active_billing_period: nextPeriod });
+    }
     await clearElectricityRateEverywhere();
 
     const rolled = before.map((unit) => {
@@ -3470,6 +4617,8 @@ export default function Home() {
         paymentDate: "",
         billingPeriod: nextPeriod,
         scannedBillingPeriod: null,
+        paymentType: "full" as const,
+        missingKwh: false,
         rentPaid: "",
         electricityPaid: "",
         amountPaid: "",
@@ -3508,12 +4657,10 @@ export default function Home() {
           receipt_url: null,
           billing_period: nextPeriod,
         };
-        if (unitsDraftColumnsRef.current.payment_method) {
-          payload.payment_method = null;
-        }
-        if (unitsDraftColumnsRef.current.scanned_billing_period) {
-          payload.scanned_billing_period = null;
-        }
+        payload.payment_method = null;
+        payload.scanned_billing_period = null;
+        payload.payment_type = "full";
+        payload.missing_kwh = false;
 
         if (hasValidCurrent) {
           payload.previous_reading = currentNum;
@@ -3523,28 +4670,7 @@ export default function Home() {
           payload.payment_status = "Unpaid";
         }
 
-        const { error } = await supabase
-          .from("Units")
-          .update(payload)
-          .eq("id", unit.id);
-
-        if (
-          error &&
-          unitsDraftColumnsRef.current.scanned_billing_period &&
-          isMissingColumnError(error.message, "scanned_billing_period")
-        ) {
-          unitsDraftColumnsRef.current.scanned_billing_period = false;
-          delete payload.scanned_billing_period;
-          await supabase.from("Units").update(payload).eq("id", unit.id);
-        } else if (
-          error &&
-          unitsDraftColumnsRef.current.payment_method &&
-          isMissingColumnError(error.message, "payment_method")
-        ) {
-          unitsDraftColumnsRef.current.payment_method = false;
-          delete payload.payment_method;
-          await supabase.from("Units").update(payload).eq("id", unit.id);
-        }
+        await updateUnitRow(unit.id, payload);
       }),
     );
   }
@@ -3583,7 +4709,7 @@ export default function Home() {
     if (item.paymentStatus === "Paid") {
       return false;
     }
-    if (!hasValidElectricityRate) {
+    if (item.paymentType !== "rent_only" && !hasValidElectricityRate) {
       return false;
     }
     if (getStaffMarkPaidBlockers(item).length > 0) {
@@ -3592,7 +4718,7 @@ export default function Home() {
     if (!isAdmin && !hasScannedReceipt(item)) {
       return false;
     }
-    if (!isAdmin && hasBillingPeriodMismatch(item)) {
+    if (!isAdmin && hasPeriodError(item)) {
       return false;
     }
     return true;
@@ -3613,7 +4739,7 @@ export default function Home() {
       return;
     }
 
-    if (!isAdmin && hasBillingPeriodMismatch(item)) {
+    if (!isAdmin && hasPeriodError(item)) {
       announceWarning();
       patchUnit(item.id, {
         message: formatAlert(billingPeriodMismatchMessage(item)),
@@ -3621,7 +4747,7 @@ export default function Home() {
       return;
     }
 
-    if (!hasValidElectricityRate) {
+    if (item.paymentType !== "rent_only" && !hasValidElectricityRate) {
       announceWarning();
       patchUnit(item.id, {
         message: formatAlert(electricityRateRequiredMessage),
@@ -3644,7 +4770,7 @@ export default function Home() {
       return;
     }
 
-    if (hasBillingPeriodMismatch(item)) {
+    if (hasPeriodError(item)) {
       announceWarning();
       const confirmed = window.confirm(
         `${formatAlert(billingPeriodMismatchMessage(item))}\n\nLog this payment anyway?`,
@@ -3675,9 +4801,9 @@ export default function Home() {
         message: formatAlert(
           !isAdmin && !hasScannedReceipt(item)
             ? STAFF_RECEIPT_REQUIRED_HINT
-            : !isAdmin && hasBillingPeriodMismatch(item)
+            : !isAdmin && hasPeriodError(item)
               ? billingPeriodMismatchMessage(item)
-              : !hasValidElectricityRate
+              : item.paymentType !== "rent_only" && !hasValidElectricityRate
                 ? electricityRateRequiredMessage
                 : staffMarkPaidHint(blockers),
         ),
@@ -3695,6 +4821,231 @@ export default function Home() {
     }
   }
 
+  /** Writes a Payments row, dropping optional columns this project's schema lacks. */
+  async function runPaymentWrite(
+    body: Record<string, unknown>,
+    execute: (
+      payload: Record<string, unknown>,
+    ) => PromiseLike<{
+      data: PaymentRow | null;
+      error: { message: string } | null;
+    }>,
+  ) {
+    const next = { ...body };
+    if (!("updated_by" in next)) {
+      next.updated_by = receivedByFromUser(user);
+    }
+    if (!("updated_at" in next)) {
+      next.updated_at = new Date().toISOString();
+    }
+    for (const column of OPTIONAL_PAYMENT_COLUMNS) {
+      if (!paymentsColumnsRef.current[column]) {
+        delete next[column];
+      }
+    }
+
+    let result = await execute(next);
+    for (
+      let attempt = 0;
+      attempt < OPTIONAL_PAYMENT_COLUMNS.length && result.error;
+      attempt += 1
+    ) {
+      let stripped = false;
+      for (const column of OPTIONAL_PAYMENT_COLUMNS) {
+        if (
+          column in next &&
+          isMissingColumnError(result.error.message, column)
+        ) {
+          paymentsColumnsRef.current[column] = false;
+          delete next[column];
+          stripped = true;
+        }
+      }
+      if (!stripped) {
+        break;
+      }
+      result = await execute(next);
+    }
+    return result;
+  }
+
+  async function insertPaymentRow(row: Record<string, unknown>) {
+    if (!supabase) {
+      return {
+        data: null as PaymentRow | null,
+        error: { message: "Supabase is not configured." } as {
+          message: string;
+        } | null,
+      };
+    }
+
+    const client = supabase;
+    if (row.unit_id !== undefined && row.unit_id !== null) {
+      markLocalWrite(String(row.unit_id));
+    }
+    return runPaymentWrite(row, (payload) =>
+      client.from("Payments").insert(payload).select("*").single(),
+    );
+  }
+
+  async function updatePaymentRow(
+    paymentId: string,
+    patch: Record<string, unknown>,
+  ) {
+    if (!supabase) {
+      return {
+        data: null as PaymentRow | null,
+        error: { message: "Supabase is not configured." } as {
+          message: string;
+        } | null,
+      };
+    }
+
+    const client = supabase;
+    markLocalWrite(`payment:${paymentId}`);
+    return runPaymentWrite(patch, (payload) =>
+      client
+        .from("Payments")
+        .update(payload)
+        .eq("id", paymentId)
+        .select("*")
+        .single(),
+    );
+  }
+
+  async function recordPartialPayment(item: DashboardUnit) {
+    if (item.paymentStatus === "Paid") {
+      return;
+    }
+
+    if (!isAdmin && !hasScannedReceipt(item)) {
+      announceWarning();
+      patchUnit(item.id, {
+        message: formatAlert(STAFF_RECEIPT_REQUIRED_HINT),
+      });
+      return;
+    }
+
+    if (!isAdmin && hasPeriodError(item)) {
+      announceWarning();
+      patchUnit(item.id, {
+        message: formatAlert(billingPeriodMismatchMessage(item)),
+      });
+      return;
+    }
+
+    const blockers = getStaffMarkPaidBlockers(item);
+    if (blockers.length > 0) {
+      announceWarning();
+      patchUnit(item.id, {
+        message: formatAlert(staffMarkPaidHint(blockers)),
+      });
+      return;
+    }
+
+    if (!supabase) {
+      announceWarning();
+      patchUnit(item.id, {
+        message: formatAlert("Supabase is not configured."),
+      });
+      return;
+    }
+
+    if (isMobile) {
+      unlockAudio(audioCtxRef);
+    }
+
+    const amountPaid = Number(item.amountPaid);
+    const scannedRent = Number(item.rentPaid);
+    const rentPaidSnapshot =
+      item.rentPaid.trim() !== "" && Number.isFinite(scannedRent)
+        ? scannedRent
+        : amountPaid;
+    const rentDue = item.baseRent + item.balance;
+    const paymentDate =
+      item.paymentDate.trim() || new Date().toISOString().slice(0, 10);
+    const billingPeriod = item.billingPeriod.trim() || null;
+
+    const { data, error } = await insertPaymentRow({
+      unit_id: item.id,
+      base_rent: Number(item.baseRent),
+      rent_paid: rentPaidSnapshot,
+      electricity_fee: 0,
+      electricity_rate: null,
+      electricity_charge: 0,
+      consumed_kwh: null,
+      payment_date: paymentDate,
+      billing_period: billingPeriod,
+      amount_paid: amountPaid,
+      total_due: Math.max(rentDue, amountPaid),
+      status: "Partial",
+      payment_type: "rent_only",
+      payment_method: item.paymentMethod || null,
+      receipt_url: item.receiptUrl,
+      received_by: receivedByFromUser(user),
+    });
+
+    if (error || !data) {
+      announceWarning();
+      patchUnit(item.id, {
+        message: formatAlert(error?.message ?? "Could not record the payment."),
+      });
+      return;
+    }
+
+    const unitPartialError = await updateUnitRow(item.id, {
+      payment_status: "Partial",
+    });
+
+    if (unitPartialError) {
+      announceWarning();
+      patchUnit(item.id, {
+        message: formatAlert(unitPartialError.message),
+      });
+      return;
+    }
+
+    const clearedDraft: Partial<DashboardUnit> = {
+      paymentId: String(data.id),
+      paymentStatus: "Partial",
+      paymentType: "electricity_only",
+      missingKwh: false,
+      receiptUrl: null,
+      scannedBillingPeriod: null,
+      paymentDate: "",
+      rentPaid: "",
+      electricityPaid: "",
+      amountPaid: "",
+      message: null,
+    };
+    patchUnit(item.id, clearedDraft);
+    unitsRef.current = unitsRef.current.map((unit) =>
+      unit.id === item.id ? { ...unit, ...clearedDraft } : unit,
+    );
+    await persistUnitDraftNow(item.id);
+
+    setAllPaymentRows((current) => [
+      data,
+      ...current.filter((row) => String(row.id) !== String(data.id)),
+    ]);
+
+    const labels = new Map(
+      unitsRef.current.map((unit) => [unit.id, unit.label]),
+    );
+    const [entry] = paymentsToLedger([data], labels);
+    if (entry) {
+      setLedger((current) => [
+        entry,
+        ...current.filter((row) => row.id !== entry.id),
+      ]);
+    }
+
+    if (isMobile) {
+      playApplePayChime(audioCtxRef);
+    }
+    announceSuccess(`${item.label} Partial Payment Recorded`);
+  }
+
   async function changePaymentStatus(item: DashboardUnit, next: PaymentStatus) {
     if (next === item.paymentStatus) {
       return;
@@ -3706,6 +5057,10 @@ export default function Home() {
     }
 
     const markingPaid = next === "Paid";
+    if (markingPaid && item.paymentType === "rent_only") {
+      await recordPartialPayment(item);
+      return;
+    }
     if (markingPaid && !isAdmin && !hasScannedReceipt(item)) {
       announceWarning();
       patchUnit(item.id, {
@@ -3714,7 +5069,7 @@ export default function Home() {
       return;
     }
 
-    if (markingPaid && !isAdmin && hasBillingPeriodMismatch(item)) {
+    if (markingPaid && !isAdmin && hasPeriodError(item)) {
       announceWarning();
       patchUnit(item.id, {
         message: formatAlert(billingPeriodMismatchMessage(item)),
@@ -3776,12 +5131,16 @@ export default function Home() {
       ? scannedElectricity
       : calculatedElectricity;
     const scannedRent = Number(item.rentPaid);
+    const electricityOnly = item.paymentType === "electricity_only";
     const rentPaidSnapshot =
       item.rentPaid.trim() !== "" && Number.isFinite(scannedRent)
         ? scannedRent
-        : Number(item.baseRent);
-    const totalDue =
-      bill?.totalAmountDue == null
+        : electricityOnly
+          ? 0
+          : Number(item.baseRent);
+    const totalDue = electricityOnly
+      ? (electricityChargeSnapshot ?? 0) + item.balance
+      : bill?.totalAmountDue == null
         ? item.baseRent + item.balance
         : Number(bill.totalAmountDue);
     const scannedTotal = Number(item.amountPaid);
@@ -3804,50 +5163,50 @@ export default function Home() {
         return;
       }
 
-      const { data, error } = await supabase
-        .from("Payments")
-        .insert({
-          unit_id: item.id,
-          base_rent: Number(item.baseRent),
-          rent_paid: rentPaidSnapshot,
-          electricity_fee: electricityChargeSnapshot ?? 0,
-          electricity_rate: rateSnapshot,
-          electricity_charge: electricityChargeSnapshot,
-          consumed_kwh: consumedKwh,
-          payment_date: paymentDate,
-          billing_period: billingPeriod,
-          amount_paid: amountPaid,
-          total_due: amountPaid,
-          status: "Paid",
-          payment_method: item.paymentMethod || null,
-          receipt_url: item.receiptUrl,
-          received_by: receivedBy,
-        })
-        .select("*")
-        .single();
+      const { data, error } = await insertPaymentRow({
+        unit_id: item.id,
+        base_rent: Number(item.baseRent),
+        rent_paid: rentPaidSnapshot,
+        electricity_fee: electricityChargeSnapshot ?? 0,
+        electricity_rate: rateSnapshot,
+        electricity_charge: electricityChargeSnapshot,
+        consumed_kwh: consumedKwh,
+        payment_date: paymentDate,
+        billing_period: billingPeriod,
+        amount_paid: amountPaid,
+        total_due: amountPaid,
+        status: "Paid",
+        payment_type: electricityOnly ? "electricity_only" : "full",
+        payment_method: item.paymentMethod || null,
+        receipt_url: item.receiptUrl,
+        received_by: receivedBy,
+      });
 
-      if (error) {
+      if (error || !data) {
         announceWarning();
         patchUnit(item.id, {
           paymentStatus: item.paymentStatus,
-          message: formatAlert(error.message),
+          message: formatAlert(error?.message ?? "Could not save the payment."),
         });
         return;
       }
 
-      const { error: unitPaidError } = await supabase
-        .from("Units")
-        .update({
-          balance: nextBalance,
-          payment_status: "Paid",
-          payment_date: paymentDate,
-          billing_period: billingPeriod,
-          rent_paid: rentPaidSnapshot,
-          electricity_paid: electricityChargeSnapshot,
-          total_paid: amountPaid,
-          receipt_url: item.receiptUrl,
-        })
-        .eq("id", item.id);
+      const confirmedScanPeriod =
+        item.scannedBillingPeriod?.trim() ||
+        billingPeriod?.trim() ||
+        item.billingPeriod.trim() ||
+        null;
+      const unitPaidError = await updateUnitRow(item.id, {
+        scanned_billing_period: confirmedScanPeriod,
+        balance: nextBalance,
+        payment_status: "Paid",
+        payment_date: paymentDate,
+        billing_period: billingPeriod,
+        rent_paid: rentPaidSnapshot,
+        electricity_paid: electricityChargeSnapshot,
+        total_paid: amountPaid,
+        receipt_url: item.receiptUrl,
+      });
 
       if (unitPaidError) {
         announceWarning();
@@ -3858,9 +5217,17 @@ export default function Home() {
         return;
       }
 
+      setAllPaymentRows((current) => [
+        data,
+        ...current.filter((row) => String(row.id) !== String(data.id)),
+      ]);
+
+      clearFreshScan(item.id);
       patchUnit(item.id, {
         paymentId: String(data.id),
         paymentStatus: "Paid",
+        scannedBillingPeriod: confirmedScanPeriod,
+        missingKwh: false,
         balance: nextBalance,
         paymentDate,
         billingPeriod: billingPeriod ?? item.billingPeriod,
@@ -3892,10 +5259,9 @@ export default function Home() {
     }
 
     if (supabase) {
-      const { error: unitStatusError } = await supabase
-        .from("Units")
-        .update({ payment_status: next })
-        .eq("id", item.id);
+      const unitStatusError = await updateUnitRow(item.id, {
+        payment_status: next,
+      });
 
       if (unitStatusError) {
         announceWarning();
@@ -3908,10 +5274,9 @@ export default function Home() {
     }
 
     if (supabase && item.paymentId) {
-      const { error } = await supabase
-        .from("Payments")
-        .update({ status: next })
-        .eq("id", item.paymentId);
+      const { error } = await updatePaymentRow(item.paymentId, {
+        status: next,
+      });
 
       if (error) {
         announceWarning();
@@ -3924,6 +5289,90 @@ export default function Home() {
     }
 
     patchUnit(item.id, { paymentStatus: next, message: null });
+  }
+
+  function focusUnitFromChip(unit: DashboardUnit) {
+    triggerHaptic("selection");
+    setActiveTier(unit.baseRent);
+    setSelectedDesktopUnitId(unit.id);
+    setExpandedUnitId(unit.id);
+
+    let attempts = 0;
+    const scrollWhenReady = () => {
+      attempts += 1;
+      const target = [
+        document.getElementById(`unit-card-${unit.id}`),
+        document.getElementById(`unit-row-${unit.id}`),
+      ].find((element) => element && element.offsetParent !== null);
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        window.setTimeout(
+          () => target.scrollIntoView({ behavior: "smooth", block: "center" }),
+          380,
+        );
+        return;
+      }
+      if (attempts < 14) {
+        window.setTimeout(scrollWhenReady, 100);
+      }
+    };
+    window.setTimeout(scrollWhenReady, 80);
+  }
+
+  function renderUnitFlagPills(
+    item: DashboardUnit,
+    options?: { selected?: boolean; wrap?: boolean },
+  ) {
+    const flags = unitFlagsById.get(item.id);
+    if (!flags || (!flags.missingKwh && !flags.balDue && !flags.periodError)) {
+      return null;
+    }
+
+    const selected = options?.selected === true;
+    const base =
+      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1";
+    const missingTone = selected
+      ? "bg-white/10 text-yellow-300 ring-white/20"
+      : isNightMode
+        ? "bg-yellow-950/70 text-yellow-300 ring-yellow-700"
+        : "bg-yellow-100 text-yellow-800 ring-yellow-300";
+    const balTone = selected
+      ? "bg-white/10 text-amber-300 ring-white/20"
+      : isNightMode
+        ? "bg-amber-950/70 text-amber-300 ring-amber-800"
+        : "bg-amber-50 text-amber-800 ring-amber-300";
+
+    const periodTone = selected
+      ? "bg-white/10 text-red-300 ring-white/20"
+      : isNightMode
+        ? "bg-red-950/70 text-red-300 ring-red-800"
+        : "bg-red-50 text-red-700 ring-red-200";
+
+    const pills = (
+      <>
+        {flags.periodError ? (
+          <span className={`${base} ${periodTone}`}>
+            <WarningIcon />
+            Period Error
+          </span>
+        ) : null}
+        {flags.missingKwh ? (
+          <span className={`${base} ${missingTone}`}>
+            <WarningIcon />
+            Missing kWh
+          </span>
+        ) : null}
+        {flags.balDue ? (
+          <span className={`${base} ${balTone}`}>Bal Due</span>
+        ) : null}
+      </>
+    );
+
+    return options?.wrap ? (
+      <span className="mt-1.5 flex flex-wrap items-center gap-1">{pills}</span>
+    ) : (
+      pills
+    );
   }
 
   function focusMatchedUnit(unit: BatchMatchedUnit) {
@@ -3949,13 +5398,39 @@ export default function Home() {
         : bill.totalAmountDue;
     const moneyMismatch = ocrMoneyMismatch(item);
     const readingMismatch = ocrReadingMismatch(item);
-    const billingMismatch = hasBillingPeriodMismatch(item);
+    const billingMismatch = hasPeriodError(item);
     const saveStatus = unitSaveStatuses[item.id];
     const markPaidBlockers = getStaffMarkPaidBlockers(item);
     const scannedReceipt = hasScannedReceipt(item);
-    const periodMismatch = hasBillingPeriodMismatch(item);
+    const periodMismatch = hasPeriodError(item);
     const cannotMarkPaid = !canSubmitMarkAsPaid(item);
-    const markPaidHintKey = !hasValidElectricityRate
+    const flags = unitFlagsById.get(item.id);
+    const isRentOnly = item.paymentType === "rent_only";
+    const needsRate = !isRentOnly;
+    const flagBanners: { key: string; text: string; tone: "yellow" | "amber" }[] =
+      [];
+    if (flags?.missingKwh) {
+      flagBanners.push({
+        key: "missing-kwh",
+        text: "kWh reading couldn't be extracted—check receipt photo and type it in",
+        tone: "yellow",
+      });
+    }
+    if (flags?.partialMessage) {
+      flagBanners.push({
+        key: "partial-due",
+        text: flags.partialMessage,
+        tone: "amber",
+      });
+    }
+    if (flags?.balMessage) {
+      flagBanners.push({
+        key: "bal-due",
+        text: flags.balMessage,
+        tone: "amber",
+      });
+    }
+    const markPaidHintKey = !hasValidElectricityRate && needsRate
       ? "electricity-rate"
       : !isAdmin && !scannedReceipt
         ? "receipt-required"
@@ -3964,7 +5439,7 @@ export default function Home() {
           : markPaidBlockers.length > 0
             ? `blockers:${markPaidBlockers.slice().sort().join(",")}`
             : null;
-    const markPaidHint = !hasValidElectricityRate
+    const markPaidHint = !hasValidElectricityRate && needsRate
       ? electricityRateRequiredMessage
       : !isAdmin && !scannedReceipt
         ? STAFF_RECEIPT_REQUIRED_HINT
@@ -3978,6 +5453,7 @@ export default function Home() {
       billingMismatch ? "billing-mismatch" : null,
       moneyMismatch ? "money-mismatch" : null,
       readingMismatch ? "reading-mismatch" : null,
+      ...flagBanners.map((banner) => banner.key),
       markPaidHintKey,
     ].filter((key): key is string => key != null);
     syncUnitAlertCache(item.id, activeAlertKeys);
@@ -4022,6 +5498,26 @@ export default function Home() {
           />
         ) : null}
 
+        {flagBanners.map((banner) => (
+          <p
+            key={banner.key}
+            role="status"
+            className={`flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+              banner.tone === "yellow"
+                ? isNightMode
+                  ? "border-yellow-700 bg-yellow-950/50 text-yellow-200"
+                  : "border-yellow-300 bg-yellow-50 text-yellow-900"
+                : isNightMode
+                  ? "border-amber-800 bg-amber-950/50 text-amber-200"
+                  : "border-amber-300 bg-amber-50 text-amber-900"
+            }`}
+          >
+            <WarningIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0">
+              {formatUnitAlert(item.id, banner.key, banner.text)}
+            </span>
+          </p>
+        ))}
         {billingMismatch ? (
           <div
             role="alert"
@@ -4072,6 +5568,51 @@ export default function Home() {
         ) : null}
 
         <div className="grid grid-cols-2 gap-x-3 gap-y-2.5">
+          <div className="col-span-2 min-w-0">
+            <span className={`mb-1 block truncate ${compactLabelClass}`}>
+              Payment Type
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="Payment type"
+              className={`grid grid-cols-3 gap-1 rounded-lg p-0.5 ${nestedBoxClass}`}
+            >
+              {PAYMENT_TYPES.map((type) => {
+                const active = item.paymentType === type;
+                return (
+                  <button
+                    key={type}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={item.paymentStatus === "Paid"}
+                    onClick={() => {
+                      if (active) {
+                        return;
+                      }
+                      triggerHaptic("selection");
+                      editUnitDraftField(
+                        item.id,
+                        { paymentType: type },
+                        { immediate: true },
+                      );
+                    }}
+                    className={`min-w-0 truncate rounded-md px-1.5 py-1.5 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                      active
+                        ? isNightMode
+                          ? "bg-zinc-100 text-zinc-900"
+                          : "bg-slate-900 text-white"
+                        : isNightMode
+                          ? "text-zinc-400 hover:text-zinc-200"
+                          : "text-slate-500 hover:text-slate-800"
+                    }`}
+                  >
+                    {PAYMENT_TYPE_LABELS[type]}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
           <label className={`block min-w-0 ${compactLabelClass}`}>
             <span className="mb-1 block truncate">Previous kWh</span>
             <input
@@ -4117,7 +5658,9 @@ export default function Home() {
                 void flushUnitDraftSave(item.id);
               }}
               placeholder="0"
-              className={compactFieldClass}
+              className={`${compactFieldClass}${
+                flags?.missingKwh ? " border-yellow-500 ring-1 ring-yellow-400" : ""
+              }`}
             />
           </label>
 
@@ -4262,7 +5805,7 @@ export default function Home() {
                     }
                     void changePaymentStatus(item, next);
                   }}
-                  className={`${compactFieldClass} pr-7 ${statusTone(item.paymentStatus, isNightMode)}`}
+                  className={`${compactFieldClass} pr-7 ${statusTone(badgeStatusFor(item), isNightMode)}`}
                   style={selectChevronStyle}
                 >
                   {PAYMENT_STATUSES.map((status) => (
@@ -4286,19 +5829,11 @@ export default function Home() {
             <input
               type="text"
               value={item.billingPeriod}
-              readOnly={!isAdmin}
-              disabled={!isAdmin}
-              onChange={(event) => {
-                changeBillingPeriod(item, event.target.value);
-              }}
-              onBlur={() => {
-                if (!isAdmin) {
-                  return;
-                }
-                void flushUnitDraftSave(item.id);
-              }}
+              readOnly
+              disabled
+              title="Shared billing period — change it with the < / > controls (Admin)"
               placeholder={billingPeriodPlaceholder}
-              className={`${compactFieldClass}${readOnlyField}`}
+              className={`${compactFieldClass} cursor-not-allowed opacity-70`}
             />
           </label>
         </div>
@@ -4382,7 +5917,7 @@ export default function Home() {
               transition={APPLE_SNAPPY}
               className="pointer-events-none inline-flex h-10 w-full items-center justify-center rounded-lg bg-slate-900 px-3 text-sm font-medium text-white hover:bg-slate-700 disabled:cursor-not-allowed disabled:bg-slate-400"
             >
-              Mark as Paid
+              {isRentOnly ? "Record Partial Payment" : "Mark as Paid"}
             </motion.button>
           </span>
         </div>
@@ -4500,24 +6035,6 @@ export default function Home() {
     }
 
     const extraction = payload as ReceiptExtraction;
-    const sanitizedKwh = sanitizeKwhReading(extraction.current_kwh);
-    const parsedKwh = Number(sanitizedKwh);
-    if (!sanitizedKwh || !Number.isFinite(parsedKwh)) {
-      const detectedUnit =
-        typeof extraction.unit === "string" ? extraction.unit.trim() : "";
-      return {
-        matched: null,
-        failed: {
-          fileName: file.name,
-          unitLabel: detectedUnit || null,
-          reason: formatAlert(
-            "The receipt did not include a readable kWh reading.",
-          ),
-          errorType: "IMAGE_ERROR",
-        },
-      };
-    }
-    extraction.current_kwh = parsedKwh;
 
     const unitName =
       typeof extraction.unit === "string" ? extraction.unit.trim() : "";
@@ -4550,6 +6067,7 @@ export default function Home() {
           : "Could not store the receipt image.",
       );
       const unitPatch = unitPatchFromExtraction(extraction, null);
+      markFreshScan(matched.id);
       setUnits((prev) => {
         const next = prev.map((unit) =>
           unit.id === matched.id
@@ -4585,6 +6103,7 @@ export default function Home() {
     // Draft only: populate editable card fields. Never auto Mark as Paid.
     // Upload + Units update happen immediately — do not wait for Mark as Paid.
     const unitPatch = unitPatchFromExtraction(extraction, receiptUrl);
+    markFreshScan(matched.id);
     setUnits((prev) => {
       const next = prev.map((unit) =>
         unit.id === matched.id ? { ...unit, ...unitPatch } : unit,
@@ -4714,7 +6233,8 @@ export default function Home() {
         const unit = unitsRef.current.find((row) => row.id === unitId);
         return (
           unit != null &&
-          (hasBillingPeriodMismatch(unit) ||
+          (isMissingKwh(unit) ||
+            hasPeriodError(unit) ||
             ocrMoneyMismatch(unit) ||
             ocrReadingMismatch(unit))
         );
@@ -4756,6 +6276,11 @@ export default function Home() {
     const [ledgerEntry] = paymentsToLedger([row], labels);
     const paymentId = String(row.id);
 
+    setAllPaymentRows((current) => [
+      row,
+      ...current.filter((existing) => String(existing.id) !== paymentId),
+    ]);
+
     if (historyRecord) {
       setPaymentHistory((current) => {
         if (!current.some((record) => record.id === paymentId)) {
@@ -4785,6 +6310,9 @@ export default function Home() {
   }
 
   function syncSharedPaymentDelete(paymentId: string) {
+    setAllPaymentRows((current) =>
+      current.filter((row) => String(row.id) !== paymentId),
+    );
     setPaymentHistory((current) =>
       current.filter((record) => record.id !== paymentId),
     );
@@ -4840,24 +6368,19 @@ export default function Home() {
     setSavingPaymentEdit(true);
     setPaymentEditError(null);
 
-    const { data, error } = await supabase
-      .from("Payments")
-      .update({
-        base_rent: baseRent,
-        rent_paid: rentPaid,
-        electricity_fee: electricityPaid ?? 0,
-        electricity_charge: electricityPaid,
-        consumed_kwh: consumedKwh,
-        total_due: totalDue,
-        amount_paid: totalDue,
-        payment_method: draft.paymentMethod || null,
-        status: draft.status,
-        billing_period: draft.billingPeriod.trim() || null,
-        payment_date: draft.paymentDate.trim() || null,
-      })
-      .eq("id", draft.id)
-      .select("*")
-      .single();
+    const { data, error } = await updatePaymentRow(draft.id, {
+      base_rent: baseRent,
+      rent_paid: rentPaid,
+      electricity_fee: electricityPaid ?? 0,
+      electricity_charge: electricityPaid,
+      consumed_kwh: consumedKwh,
+      total_due: totalDue,
+      amount_paid: totalDue,
+      payment_method: draft.paymentMethod || null,
+      status: draft.status,
+      billing_period: draft.billingPeriod.trim() || null,
+      payment_date: draft.paymentDate.trim() || null,
+    });
 
     setSavingPaymentEdit(false);
 
@@ -4964,16 +6487,13 @@ export default function Home() {
       const shouldRevert = !hasCurrentPeriodPayment;
 
       if (shouldRevert) {
-        const { error: unitError } = await supabase
-          .from("Units")
-          .update({
-            payment_status: "Unpaid",
-            payment_date: null,
-            rent_paid: null,
-            electricity_paid: null,
-            total_paid: null,
-          })
-          .eq("id", unitId);
+        const unitError = await updateUnitRow(unitId, {
+          payment_status: "Unpaid",
+          payment_date: null,
+          rent_paid: null,
+          electricity_paid: null,
+          total_paid: null,
+        });
 
         if (unitError) {
           setDeletingPaymentId(null);
@@ -5136,10 +6656,9 @@ export default function Home() {
 
       const unitIds = unitTargets.map((unit) => unit.id);
       if (unitIds.length > 0) {
-        const { error: unitUpdateError } = await supabase
-          .from("Units")
-          .update({ receipt_url: null })
-          .in("id", unitIds);
+        const unitUpdateError = await updateUnitRow(unitIds, {
+          receipt_url: null,
+        });
         if (unitUpdateError) {
           setDeletingPeriodFiles(false);
           announceWarning();
@@ -5873,6 +7392,51 @@ export default function Home() {
           <p className={errorBannerClass}>{formatAlert(loadError)}</p>
         ) : null}
 
+        {needsActionUnits.length > 0 ? (
+          <section
+            aria-label="Needs action"
+            className={`rounded-2xl px-3 py-2.5 ${cardShellClass}`}
+          >
+            <div className="flex items-center gap-1.5">
+              <WarningIcon
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  isNightMode ? "text-amber-300" : "text-amber-600"
+                }`}
+              />
+              <h2
+                className={`text-xs font-semibold uppercase tracking-wide ${
+                  isNightMode ? "text-amber-300" : "text-amber-700"
+                }`}
+              >
+                Needs Action
+              </h2>
+              <span className={`text-xs tabular-nums ${mutedTextClass}`}>
+                {needsActionUnits.length}
+              </span>
+            </div>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {needsActionUnits.map((unit) => (
+                <motion.button
+                  key={unit.id}
+                  type="button"
+                  whileTap={{ scale: 0.94 }}
+                  transition={APPLE_SNAPPY}
+                  onClick={() => focusUnitFromChip(unit)}
+                  className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${
+                    isNightMode
+                      ? "bg-amber-950/60 text-amber-200 ring-amber-800"
+                      : "bg-amber-50 text-amber-900 ring-amber-200"
+                  }`}
+                >
+                  <span className="tabular-nums">{unit.label}</span>
+                  {" · "}
+                  {(unitFlagsById.get(unit.id)?.reasons ?? []).join(", ")}
+                </motion.button>
+              ))}
+            </div>
+          </section>
+        ) : null}
+
         <LayoutGroup id="rent-tiers">
           <div
             role="tablist"
@@ -5966,6 +7530,7 @@ export default function Home() {
                       return (
                         <motion.article
                           key={item.id}
+                          id={`unit-card-${item.id}`}
                           layout="position"
                           transition={APPLE_FLUID}
                           whileTap={{ scale: 0.98 }}
@@ -5990,10 +7555,12 @@ export default function Home() {
                                   {item.label}
                                 </h2>
                                 <PaymentStatusBadge
-                                  status={item.paymentStatus}
+                                  status={badgeStatusFor(item)}
+                                  label={badgeLabelFor(item)}
                                   isMobile
-                                  className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${statusTone(item.paymentStatus, isNightMode)}`}
+                                  className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${statusTone(badgeStatusFor(item), isNightMode)}`}
                                 />
+                                {renderUnitFlagPills(item)}
                                 <span className={occupancyTone(isNightMode)}>
                                   {item.status}
                                 </span>
@@ -6094,6 +7661,7 @@ export default function Home() {
                   return (
                     <motion.button
                       key={item.id}
+                      id={`unit-row-${item.id}`}
                       type="button"
                       layout="position"
                       transition={APPLE_FLUID}
@@ -6121,15 +7689,16 @@ export default function Home() {
                         >
                           {item.status}
                         </span>
+                        {renderUnitFlagPills(item, { selected, wrap: true })}
                       </span>
                       <span
                         className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${
                           selected
                             ? "bg-white/10 text-white ring-white/20"
-                            : statusTone(item.paymentStatus, isNightMode)
+                            : statusTone(badgeStatusFor(item), isNightMode)
                         }`}
                       >
-                        {item.paymentStatus}
+                        {badgeLabelFor(item) ?? item.paymentStatus}
                       </span>
                     </motion.button>
                   );
@@ -6150,10 +7719,12 @@ export default function Home() {
                         {selectedDesktopUnit.label}
                       </h2>
                       <PaymentStatusBadge
-                        status={selectedDesktopUnit.paymentStatus}
+                        status={badgeStatusFor(selectedDesktopUnit)}
+                        label={badgeLabelFor(selectedDesktopUnit)}
                         isMobile={false}
-                        className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${statusTone(selectedDesktopUnit.paymentStatus, isNightMode)}`}
+                        className={`rounded-full px-2.5 py-1 text-xs font-semibold ring-1 ${statusTone(badgeStatusFor(selectedDesktopUnit), isNightMode)}`}
                       />
+                      {renderUnitFlagPills(selectedDesktopUnit)}
                       <span className={occupancyTone(isNightMode)}>
                         {selectedDesktopUnit.status}
                       </span>
@@ -7136,6 +8707,53 @@ export default function Home() {
               </button>
             </div>
             <div className="flex-1 overflow-y-auto px-5 py-4">
+              {!historyLoading && !historyError
+                ? (() => {
+                    const remaining = computeRemainingPayments(paymentHistory);
+                    if (remaining.length === 0) {
+                      return null;
+                    }
+                    return (
+                      <section
+                        aria-label="Remaining payments needed"
+                        className={`mb-4 rounded-2xl border px-4 py-3 ${
+                          isNightMode
+                            ? "border-amber-800 bg-amber-950/40 text-amber-100"
+                            : "border-amber-300 bg-amber-50 text-amber-900"
+                        }`}
+                      >
+                        <h3 className="flex items-center gap-1.5 text-sm font-semibold">
+                          <WarningIcon className="h-4 w-4 shrink-0" />
+                          Remaining Payments Needed
+                        </h3>
+                        <ul className="mt-2 space-y-1.5 text-sm">
+                          {remaining.map((entry) => (
+                            <li
+                              key={entry.periodKey || "no-period"}
+                              className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5"
+                            >
+                              <span className="font-medium">
+                                {entry.billingPeriod}
+                              </span>
+                              <span className="tabular-nums">
+                                {[
+                                  entry.electricityDue
+                                    ? "Electricity unpaid"
+                                    : null,
+                                  entry.shortfall > 0
+                                    ? `${formatMaybePeso(entry.shortfall)} short`
+                                    : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    );
+                  })()
+                : null}
               {historyLoading ? (
                 <div
                   className={`h-24 animate-pulse rounded-xl ${
@@ -7910,6 +9528,34 @@ export default function Home() {
                 Pinch to zoom · tap outside to close
               </p>
             </motion.div>
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+      <AnimatePresence>
+        {liveToast ? (
+          <motion.div
+            key={liveToast.id}
+            role="status"
+            aria-live="polite"
+            initial={{ opacity: 0, y: -12, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.98 }}
+            transition={{ type: "spring", stiffness: 380, damping: 32 }}
+            className="pointer-events-none fixed inset-x-0 top-3 z-[70] flex justify-center px-4"
+          >
+            <div
+              className={`flex max-w-md items-center gap-2 rounded-full px-3.5 py-2 text-xs font-medium shadow-lg ring-1 backdrop-blur-xl ${
+                isNightMode
+                  ? "bg-zinc-900/90 text-zinc-100 ring-white/15"
+                  : "bg-white/90 text-slate-800 ring-black/10"
+              }`}
+            >
+              <span className="relative flex h-2 w-2 shrink-0">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+              </span>
+              <span className="min-w-0 truncate">{liveToast.message}</span>
+            </div>
           </motion.div>
         ) : null}
       </AnimatePresence>
