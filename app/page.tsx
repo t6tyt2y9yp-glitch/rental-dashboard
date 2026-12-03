@@ -1762,6 +1762,109 @@ type UnitFlags = {
   reasons: string[];
 };
 
+type HeaderBadgeTone = "red" | "amber" | "emerald" | "yellow" | "muted";
+
+const HEADER_BADGE_TONES: Record<HeaderBadgeTone, string> = {
+  red: "bg-red-500/15 text-red-500 border border-red-500/30",
+  amber: "bg-amber-500/15 text-amber-500 border border-amber-500/30",
+  emerald: "bg-emerald-500/15 text-emerald-500 border border-emerald-500/30",
+  yellow: "bg-yellow-500/15 text-yellow-500 border border-yellow-500/30",
+  muted: "bg-zinc-500/10 text-zinc-400 border border-zinc-500/20",
+};
+
+function HeaderIconBadge({
+  tone,
+  label,
+  children,
+}: {
+  tone: HeaderBadgeTone;
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${HEADER_BADGE_TONES[tone]}`}
+    >
+      <svg
+        viewBox="0 0 24 24"
+        width="15"
+        height="15"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        {children}
+      </svg>
+    </span>
+  );
+}
+
+function CalendarXGlyph() {
+  return (
+    <>
+      <rect x="3" y="4" width="18" height="18" rx="2" />
+      <path d="M16 2v4M8 2v4M3 10h18M9.5 13.5l5 5M14.5 13.5l-5 5" />
+    </>
+  );
+}
+
+function PieHalfGlyph() {
+  return (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" fillOpacity="0.4" />
+    </>
+  );
+}
+
+function CheckGlyph() {
+  return <path d="M5 12.5l4.5 4.5L19 7.5" />;
+}
+
+function ClockGlyph() {
+  return (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7v5l3 2" />
+    </>
+  );
+}
+
+function BoltOffGlyph() {
+  return (
+    <>
+      <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />
+      <path d="M3 3l18 18" />
+    </>
+  );
+}
+
+function HistoryGlyph() {
+  return (
+    <>
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l4 2" />
+    </>
+  );
+}
+
+function UserSlashGlyph() {
+  return (
+    <>
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1" />
+      <path d="M3 3l18 18" />
+    </>
+  );
+}
+
 function WarningIcon({ className }: { className?: string }) {
   return (
     <svg
@@ -5319,6 +5422,74 @@ export default function Home() {
     window.setTimeout(scrollWhenReady, 80);
   }
 
+  /** Collapsed-header icons: slot 1 = primary status, slot 2 = one secondary alert. */
+  function renderUnitHeaderBadges(item: DashboardUnit) {
+    const flags = unitFlagsById.get(item.id);
+    const periodError = flags?.periodError === true;
+
+    let primary: ReactNode;
+    if (periodError) {
+      primary = (
+        <HeaderIconBadge
+          tone="red"
+          label="Period Error — billing period on the receipt could not be verified"
+        >
+          <CalendarXGlyph />
+        </HeaderIconBadge>
+      );
+    } else if (item.paymentStatus === "Partial") {
+      primary = (
+        <HeaderIconBadge
+          tone="amber"
+          label={flags?.partialLabel ?? "Partial payment"}
+        >
+          <PieHalfGlyph />
+        </HeaderIconBadge>
+      );
+    } else if (item.paymentStatus === "Paid") {
+      primary = (
+        <HeaderIconBadge tone="emerald" label="Paid">
+          <CheckGlyph />
+        </HeaderIconBadge>
+      );
+    } else {
+      primary = (
+        <HeaderIconBadge tone="red" label="Unpaid">
+          <ClockGlyph />
+        </HeaderIconBadge>
+      );
+    }
+
+    let secondary: ReactNode = null;
+    if (!periodError) {
+      if (flags?.missingKwh) {
+        secondary = (
+          <HeaderIconBadge tone="yellow" label="Missing kWh">
+            <BoltOffGlyph />
+          </HeaderIconBadge>
+        );
+      } else if (flags?.balDue) {
+        secondary = (
+          <HeaderIconBadge tone="amber" label="Prior balance due">
+            <HistoryGlyph />
+          </HeaderIconBadge>
+        );
+      }
+    }
+
+    return (
+      <>
+        {item.status === "Vacant" ? (
+          <HeaderIconBadge tone="muted" label="Vacant">
+            <UserSlashGlyph />
+          </HeaderIconBadge>
+        ) : null}
+        {primary}
+        {secondary}
+      </>
+    );
+  }
+
   function renderUnitFlagPills(
     item: DashboardUnit,
     options?: { selected?: boolean; wrap?: boolean },
@@ -6910,7 +7081,9 @@ export default function Home() {
               transition={APPLE_SNAPPY}
               onClick={() => void signOut()}
               disabled={signingOut}
-              className={`inline-flex h-8 items-center gap-1 rounded-full border px-2.5 text-xs font-medium disabled:opacity-50 ${hairlineBorderClass} ${
+              aria-label="Sign Out"
+              title="Sign Out"
+              className={`inline-flex h-8 w-8 items-center justify-center rounded-full border disabled:opacity-50 ${hairlineBorderClass} ${
                 isNightMode
                   ? "bg-[#2C2C2E] text-zinc-100"
                   : "bg-white text-slate-700"
@@ -6928,7 +7101,6 @@ export default function Home() {
                   clipRule="evenodd"
                 />
               </svg>
-              {signingOut ? "…" : "Sign Out"}
             </motion.button>
           </div>
         </div>
@@ -7549,58 +7721,52 @@ export default function Home() {
                             }}
                             className="flex w-full items-center gap-3 px-4 py-3 text-left"
                           >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <h2 className="text-base font-semibold tabular-nums">
-                                  {item.label}
-                                </h2>
-                                <PaymentStatusBadge
-                                  status={badgeStatusFor(item)}
-                                  label={badgeLabelFor(item)}
-                                  isMobile
-                                  className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ${statusTone(badgeStatusFor(item), isNightMode)}`}
-                                />
-                                {renderUnitFlagPills(item)}
-                                <span className={occupancyTone(isNightMode)}>
-                                  {item.status}
-                                </span>
-                                {unitSaveStatuses[item.id] ? (
-                                  <span
-                                    className={`text-[11px] font-medium ${
-                                      unitSaveStatuses[item.id] === "saving"
-                                        ? mutedTextClass
-                                        : unitSaveStatuses[item.id] === "saved"
-                                          ? isNightMode
-                                            ? "text-emerald-400"
-                                            : "text-emerald-700"
-                                          : isNightMode
-                                            ? "text-red-300"
-                                            : "text-rose-700"
-                                    }`}
-                                  >
-                                    {unitSaveStatuses[item.id] === "saving"
+                            <h2 className="min-w-0 truncate text-base font-semibold tabular-nums">
+                              {item.label}
+                            </h2>
+                            <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                              {unitSaveStatuses[item.id] ? (
+                                <span
+                                  role="status"
+                                  aria-label={
+                                    unitSaveStatuses[item.id] === "saving"
+                                      ? "Saving"
+                                      : unitSaveStatuses[item.id] === "saved"
+                                        ? "Saved"
+                                        : "Save failed"
+                                  }
+                                  title={
+                                    unitSaveStatuses[item.id] === "saving"
                                       ? "Saving…"
                                       : unitSaveStatuses[item.id] === "saved"
                                         ? "Saved"
-                                        : "Save failed"}
-                                  </span>
-                                ) : null}
-                              </div>
+                                        : "Save failed"
+                                  }
+                                  className={`h-1.5 w-1.5 rounded-full ${
+                                    unitSaveStatuses[item.id] === "saving"
+                                      ? "animate-pulse bg-zinc-400"
+                                      : unitSaveStatuses[item.id] === "saved"
+                                        ? "bg-emerald-500"
+                                        : "bg-red-500"
+                                  }`}
+                                />
+                              ) : null}
+                              {renderUnitHeaderBadges(item)}
+                              <motion.svg
+                                viewBox="0 0 20 20"
+                                fill="currentColor"
+                                aria-hidden="true"
+                                animate={{ rotate: expanded ? 180 : 0 }}
+                                transition={APPLE_SNAPPY}
+                                className="h-5 w-5 shrink-0 text-slate-500"
+                              >
+                                <path
+                                  fillRule="evenodd"
+                                  d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 11.17l3.71-3.94a.75.75 0 1 1 1.08 1.04l-4.25 4.5a.75.75 0 0 1-1.08 0l-4.25-4.5a.75.75 0 0 1 .02-1.06Z"
+                                  clipRule="evenodd"
+                                />
+                              </motion.svg>
                             </div>
-                            <motion.svg
-                              viewBox="0 0 20 20"
-                              fill="currentColor"
-                              aria-hidden="true"
-                              animate={{ rotate: expanded ? 180 : 0 }}
-                              transition={APPLE_SNAPPY}
-                              className="h-5 w-5 shrink-0 text-slate-500"
-                            >
-                              <path
-                                fillRule="evenodd"
-                                d="M5.23 7.21a.75.75 0 0 1 1.06.02L10 11.17l3.71-3.94a.75.75 0 1 1 1.08 1.04l-4.25 4.5a.75.75 0 0 1-1.08 0l-4.25-4.5a.75.75 0 0 1 .02-1.06Z"
-                                clipRule="evenodd"
-                              />
-                            </motion.svg>
                           </motion.button>
                           <AnimatePresence initial={false}>
                             {expanded ? (
