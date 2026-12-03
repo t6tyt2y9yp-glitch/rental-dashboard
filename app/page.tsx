@@ -412,89 +412,29 @@ function formatBillingPeriodRange(
   return `${MONTH_NAMES[startMonthIndex]} ${startYear} - ${MONTH_NAMES[endMonthIndex]} ${endYear}`;
 }
 
-/** Expected active period from calendar date (Asia/Manila). Rolls on the 10th. */
+/** `YYYY-MM` in Asia/Manila, compared to settings.last_auto_rollover_month. */
+function getManilaYearMonth(date: Date) {
+  const { year, monthIndex } = getManilaDateParts(date);
+  return `${year}-${String(monthIndex + 1).padStart(2, "0")}`;
+}
+
+/**
+ * Expected period in Asia/Manila.
+ * Before the 10th: (month - 2) – (month - 1). On/after the 10th: (month - 1) – month.
+ * Dec 3 → October - November. Dec 10 → November - December.
+ */
 function getExpectedBillingPeriod(date: Date) {
   const { year, monthIndex, day } = getManilaDateParts(date);
-
-  if (day < 10) {
-    const startMonthIndex = (monthIndex - 1 + 12) % 12;
-    const startYear = monthIndex === 0 ? year - 1 : year;
-    return formatBillingPeriodRange(
-      startMonthIndex,
-      startYear,
-      monthIndex,
-      year,
-    );
-  }
-
-  const endMonthIndex = (monthIndex + 1) % 12;
-  const endYear = monthIndex === 11 ? year + 1 : year;
-  return formatBillingPeriodRange(monthIndex, year, endMonthIndex, endYear);
-}
-
-function parseBillingPeriodStart(
-  period: string,
-): { year: number; monthIndex: number } | null {
-  const trimmed = period.trim();
-  if (!trimmed) {
-    return null;
-  }
-
-  const dual =
-    /^([A-Za-z]+)\s+(\d{4})\s*-\s*([A-Za-z]+)\s+(\d{4})$/.exec(trimmed);
-  if (dual) {
-    const monthIndex = MONTH_NAMES.findIndex(
-      (month) => month.toLowerCase() === dual[1].toLowerCase(),
-    );
-    const year = Number(dual[2]);
-    if (monthIndex < 0 || !Number.isFinite(year)) {
-      return null;
-    }
-    return { year, monthIndex };
-  }
-
-  const single = /^([A-Za-z]+)\s*-\s*([A-Za-z]+)\s+(\d{4})$/.exec(trimmed);
-  if (!single) {
-    return null;
-  }
-
-  const startMonthIndex = MONTH_NAMES.findIndex(
-    (month) => month.toLowerCase() === single[1].toLowerCase(),
+  const endMonthIndex = day < 10 ? (monthIndex + 11) % 12 : monthIndex;
+  const endYear = day < 10 && monthIndex === 0 ? year - 1 : year;
+  const startMonthIndex = (endMonthIndex + 11) % 12;
+  const startYear = startMonthIndex > endMonthIndex ? endYear - 1 : endYear;
+  return formatBillingPeriodRange(
+    startMonthIndex,
+    startYear,
+    endMonthIndex,
+    endYear,
   );
-  const endMonthIndex = MONTH_NAMES.findIndex(
-    (month) => month.toLowerCase() === single[2].toLowerCase(),
-  );
-  const endYear = Number(single[3]);
-  if (
-    startMonthIndex < 0 ||
-    endMonthIndex < 0 ||
-    !Number.isFinite(endYear)
-  ) {
-    return null;
-  }
-
-  // Single trailing year is the end month's year; start year is prior when wrap.
-  const year =
-    startMonthIndex > endMonthIndex ? endYear - 1 : endYear;
-  return { year, monthIndex: startMonthIndex };
-}
-
-/** True when stored period's start is before expected — only advance forward. */
-function isPeriodBehind(storedPeriod: string, expectedPeriod: string) {
-  const expected = parseBillingPeriodStart(expectedPeriod);
-  if (!expected) {
-    return false;
-  }
-
-  const stored = parseBillingPeriodStart(storedPeriod);
-  if (!stored) {
-    return true;
-  }
-
-  if (stored.year !== expected.year) {
-    return stored.year < expected.year;
-  }
-  return stored.monthIndex < expected.monthIndex;
 }
 
 function defaultBillingPeriodFromToday() {
@@ -1309,6 +1249,17 @@ function historyNumber(value: unknown) {
   return null;
 }
 
+/** Cash recorded on a Payments row. Never falls back to expected total_due. */
+function collectedPaymentAmount(row: PaymentRow) {
+  const raw =
+    row.total_paid !== null &&
+    row.total_paid !== undefined &&
+    row.total_paid !== ""
+      ? row.total_paid
+      : row.amount_paid;
+  return historyNumber(raw) ?? 0;
+}
+
 function formatRatePeso(rate: number) {
   return `₱${rate.toLocaleString("en-PH", {
     minimumFractionDigits: 2,
@@ -1606,6 +1557,7 @@ const SETTINGS_ROW_ID = 1;
 
 type SharedSettings = {
   activeBillingPeriod: string | null;
+  lastAutoRolloverMonth: string | null;
   electricityRate: number | null;
   updatedBy: string | null;
   updatedAt: string | null;
@@ -1622,8 +1574,14 @@ function sharedSettingsFromRow(row: Record<string, unknown>): SharedSettings {
     rawRate === null || rawRate === undefined || rawRate === ""
       ? null
       : Number(rawRate);
+  const lastAutoRolloverMonth =
+    typeof row.last_auto_rollover_month === "string" &&
+    row.last_auto_rollover_month.trim()
+      ? row.last_auto_rollover_month.trim()
+      : null;
   return {
     activeBillingPeriod: period,
+    lastAutoRolloverMonth,
     electricityRate:
       parsedRate !== null && Number.isFinite(parsedRate) && parsedRate > 0
         ? parsedRate
@@ -2449,8 +2407,8 @@ export default function Home() {
     useState<ThemePreference>("auto");
   // Static false for prerender — real clock sync happens in useEffect only.
   const [isNightMode, setIsNightMode] = useState(false);
-  const hasManualOverrideRef = useRef(false);
   const hasAutoAdjustedRef = useRef(false);
+  const lastAutoRolloverMonthRef = useRef<string | null>(null);
   /** Locked random suffixes for inline unit blockers — stable across keystrokes. */
   const alertSuffixCacheRef = useRef<Record<string, string>>({});
 
@@ -2970,6 +2928,8 @@ export default function Home() {
           setLoadError(null);
           setExpensesError(null);
           setSharedPeriodLocal(null);
+          lastAutoRolloverMonthRef.current = null;
+          hasAutoAdjustedRef.current = false;
           setSettingsAvailable(null);
           setSettingsHydrated(false);
           setLoading(false);
@@ -2996,6 +2956,7 @@ export default function Home() {
       setLoadError(null);
 
       setSettingsHydrated(false);
+      hasAutoAdjustedRef.current = false;
 
       const [
         settingsResult,
@@ -3093,6 +3054,8 @@ export default function Home() {
               : { ...unit, billingPeriod: sharedPeriod },
           )
         : mappedFromDb;
+      lastAutoRolloverMonthRef.current =
+        sharedSettings?.lastAutoRolloverMonth ?? null;
       setSharedPeriodLocal(sharedPeriod);
 
       const labels = new Map(mapped.map((unit) => [unit.id, unit.label]));
@@ -3111,12 +3074,16 @@ export default function Home() {
       sharedRateRef.current = rateMeta.rate;
 
       if (settingsOk && (!settingsRow || needsPeriodBootstrap)) {
-        void writeSharedSettings({
+        // Seed an empty period only after the settings read. Never replaces a stored one.
+        await writeSharedSettings({
           active_billing_period: sharedPeriod,
           ...(!settingsRow && rateMeta.rate != null
             ? { electricity_rate: rateMeta.rate }
             : {}),
         });
+        if (cancelled) {
+          return;
+        }
       }
       setSettingsHydrated(true);
       if (rateMeta.rate != null) {
@@ -3170,10 +3137,9 @@ export default function Home() {
     if (
       loading ||
       !settingsHydrated ||
+      settingsAvailable !== true ||
       !sessionUserId ||
-      units.length === 0 ||
       hasAutoAdjustedRef.current ||
-      hasManualOverrideRef.current ||
       startingNewMonth ||
       confirmingPeriodChange
     ) {
@@ -3181,45 +3147,49 @@ export default function Home() {
     }
 
     // Date read stays inside this effect only (hydration / prerender safe).
-    const expectedPeriod = getExpectedBillingPeriod(new Date());
-    const storedPeriod =
-      sharedBillingPeriodRef.current?.trim() ||
-      units.find((unit) => unit.billingPeriod.trim())?.billingPeriod.trim() ||
-      "";
+    const now = new Date();
+    const { day } = getManilaDateParts(now);
+    const currentYearMonth = getManilaYearMonth(now);
+    const alreadyRolled =
+      lastAutoRolloverMonthRef.current === currentYearMonth;
 
-    if (!isPeriodBehind(storedPeriod, expectedPeriod)) {
+    // Before the 10th, and after this month's one-time stamp, keep the stored period.
+    if (day < 10 || alreadyRolled) {
       hasAutoAdjustedRef.current = true;
       return;
     }
 
+    const expectedPeriod = getExpectedBillingPeriod(now);
+    const storedPeriod = sharedBillingPeriodRef.current?.trim() ?? "";
     hasAutoAdjustedRef.current = true;
     let cancelled = false;
 
     void (async () => {
-      // Re-check against latest units in case another pass already rolled.
-      const latestStored =
-        sharedBillingPeriodRef.current?.trim() ||
-        unitsRef.current
-          .find((unit) => unit.billingPeriod.trim())
-          ?.billingPeriod.trim() ||
-        "";
-      if (!isPeriodBehind(latestStored, expectedPeriod)) {
-        return;
+      const periodChanges = storedPeriod !== expectedPeriod;
+      if (periodChanges) {
+        setStartingNewMonth(true);
       }
-
-      setStartingNewMonth(true);
       try {
         const claim = await claimAutoRollover(
-          sharedBillingPeriodRef.current?.trim() ?? "",
+          lastAutoRolloverMonthRef.current,
+          currentYearMonth,
           expectedPeriod,
         );
         if (claim === "lost") {
-          // Another device already rolled the period — adopt it instead.
+          // Another device already stamped this month — adopt its period.
           await liveApiRef.current?.resync();
           return;
         }
+        if (claim !== "claimed") {
+          return;
+        }
+        lastAutoRolloverMonthRef.current = currentYearMonth;
+        if (!periodChanges) {
+          return;
+        }
         await applyBillingPeriodRollover(expectedPeriod, {
-          skipSettingsWrite: claim === "claimed",
+          skipSettingsWrite: true,
+          updatedBy: "auto-rollover",
         });
         if (!cancelled) {
           setAutoPeriodNotice(
@@ -3229,7 +3199,7 @@ export default function Home() {
       } catch (error) {
         console.error("Automatic billing period rollover failed:", error);
       } finally {
-        if (!cancelled) {
+        if (!cancelled && periodChanges) {
           setStartingNewMonth(false);
         }
       }
@@ -3243,8 +3213,8 @@ export default function Home() {
   }, [
     loading,
     settingsHydrated,
+    settingsAvailable,
     sessionUserId,
-    units,
     startingNewMonth,
     confirmingPeriodChange,
   ]);
@@ -3299,6 +3269,7 @@ export default function Home() {
       electricity_rate?: number | null;
     },
     stamp: string = new Date().toISOString(),
+    updatedBy: string = receivedByFromUser(user),
   ) {
     if (!supabase || settingsAvailable === false) {
       return false;
@@ -3313,7 +3284,7 @@ export default function Home() {
       {
         id: SETTINGS_ROW_ID,
         ...patch,
-        updated_by: receivedByFromUser(user),
+        updated_by: updatedBy,
         updated_at: stamp,
       },
       { onConflict: "id" },
@@ -3330,10 +3301,11 @@ export default function Home() {
     return true;
   }
 
-  /** Compare-and-set so only one device performs the automatic rollover. */
+  /** Compare-and-set so only one device stamps this Manila month. */
   async function claimAutoRollover(
-    from: string,
-    to: string,
+    fromMonth: string | null,
+    currentYearMonth: string,
+    expectedPeriod: string,
   ): Promise<"claimed" | "lost" | "unavailable"> {
     if (!supabase || settingsAvailable !== true) {
       return "unavailable";
@@ -3344,17 +3316,19 @@ export default function Home() {
     let query = supabase
       .from(SETTINGS_TABLE)
       .update({
-        active_billing_period: to,
-        updated_by: receivedByFromUser(user),
+        active_billing_period: expectedPeriod,
+        last_auto_rollover_month: currentYearMonth,
+        updated_by: "auto-rollover",
         updated_at: stamp,
       })
       .eq("id", SETTINGS_ROW_ID);
-    query = from
-      ? query.eq("active_billing_period", from)
-      : query.is("active_billing_period", null);
+    query = fromMonth
+      ? query.eq("last_auto_rollover_month", fromMonth)
+      : query.is("last_auto_rollover_month", null);
 
     const { data, error } = await query.select("id");
     if (error) {
+      console.error("[settings] auto-rollover failed:", error.message);
       if (isMissingTableError(error)) {
         setSettingsAvailable(false);
       }
@@ -3367,6 +3341,7 @@ export default function Home() {
     settings: SharedSettings,
     options: { announce: boolean },
   ) {
+    lastAutoRolloverMonthRef.current = settings.lastAutoRolloverMonth;
     const mine = isOwnSettingsStamp(settings.updatedAt);
     const announce = options.announce && !mine;
 
@@ -3897,7 +3872,7 @@ export default function Home() {
 
   async function writeElectricityRateToUnits(
     rate: number | null,
-    options?: { showNotice?: boolean },
+    options?: { showNotice?: boolean; updatedBy?: string },
   ) {
     if (!supabase) {
       return;
@@ -3907,7 +3882,11 @@ export default function Home() {
     const updatedBy = user?.email ?? null;
     lastRateUpdatedAtRef.current = updatedAt;
 
-    await writeSharedSettings({ electricity_rate: rate }, updatedAt);
+    await writeSharedSettings(
+      { electricity_rate: rate },
+      updatedAt,
+      options?.updatedBy,
+    );
 
     const ids = unitsRef.current.map((unit) => unit.id);
     if (ids.length === 0) {
@@ -3980,10 +3959,10 @@ export default function Home() {
     void persistElectricityRate(value ?? electricityRateInput);
   }
 
-  async function clearElectricityRateEverywhere() {
+  async function clearElectricityRateEverywhere(updatedBy?: string) {
     setElectricityRateInput("");
     clearStoredElectricityRate();
-    await writeElectricityRateToUnits(null);
+    await writeElectricityRateToUnits(null, { updatedBy });
   }
 
   async function signIn(event: FormEvent<HTMLFormElement>) {
@@ -4577,6 +4556,7 @@ export default function Home() {
 
   const monthlyPeriodProgress = useMemo(() => {
     const period = activeBillingPeriod.trim();
+    const activeKey = normalizeBillingPeriod(period);
     const occupied = units.filter((unit) => unit.status === "Occupied");
     const paidCount = occupied.filter((unit) => {
       if (unit.paymentStatus !== "Paid") {
@@ -4585,15 +4565,18 @@ export default function Home() {
       const unitPeriod = unit.billingPeriod.trim();
       return !unitPeriod || !period || unitPeriod === period;
     }).length;
-    const collected = ledger.reduce((sum, entry) => {
-      const entryPeriod = entry.billingPeriod?.trim() ?? "";
-      if (period && entryPeriod && entryPeriod !== period) {
+    const collected = allPaymentRows.reduce((sum, row) => {
+      const status = asPaymentStatus(row.status);
+      if (status !== "Paid" && status !== "Partial") {
         return sum;
       }
-      if (period && !entryPeriod) {
+      const periodKey = normalizeBillingPeriod(
+        typeof row.billing_period === "string" ? row.billing_period : "",
+      );
+      if (!activeKey || periodKey !== activeKey) {
         return sum;
       }
-      return sum + (entry.amountPaid ?? entry.totalPaid ?? 0);
+      return sum + collectedPaymentAmount(row);
     }, 0);
     const total = occupied.length;
     return {
@@ -4602,7 +4585,7 @@ export default function Home() {
       collected,
       ratio: total > 0 ? Math.min(1, paidCount / total) : 0,
     };
-  }, [activeBillingPeriod, ledger, units]);
+  }, [activeBillingPeriod, allPaymentRows, units]);
 
   const batchUnpaidMissing = useMemo<BatchMatchedUnit[]>(() => {
     const matchedIds = new Set(batchMatched.map((unit) => unit.unitId));
@@ -4677,7 +4660,7 @@ export default function Home() {
 
   async function applyBillingPeriodRollover(
     nextPeriod: string,
-    options?: { skipSettingsWrite?: boolean },
+    options?: { skipSettingsWrite?: boolean; updatedBy?: string },
   ) {
     // Start New Month / auto 10th-of-month rollover:
     // - NEVER call supabase.storage.from(...).remove(...)
@@ -4688,7 +4671,7 @@ export default function Home() {
     if (!options?.skipSettingsWrite) {
       await writeSharedSettings({ active_billing_period: nextPeriod });
     }
-    await clearElectricityRateEverywhere();
+    await clearElectricityRateEverywhere(options?.updatedBy);
 
     const rolled = before.map((unit) => {
       const currentNum = Number(unit.currentReading);
@@ -4775,9 +4758,6 @@ export default function Home() {
     const pending = pendingPeriodChange;
     const shouldRollover =
       pending.direction === "next" && periodResetChecked;
-
-    // Admin confirmed a manual step — don't auto-snap back this session.
-    hasManualOverrideRef.current = true;
 
     setConfirmingPeriodChange(true);
     setStartingNewMonth(true);
