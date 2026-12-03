@@ -2049,6 +2049,281 @@ function findUnitByReceiptName(units: DashboardUnit[], unitName: string) {
   );
 }
 
+function resolveActiveBillingPeriod(
+  unitRows: DashboardUnit[],
+  sharedBillingPeriod: string | null,
+  placeholder: string,
+) {
+  const fromUnits = unitRows.find((unit) => unit.billingPeriod.trim())
+    ?.billingPeriod;
+  return sharedBillingPeriod?.trim() || fromUnits?.trim() || placeholder;
+}
+
+function paymentUnitName(row: PaymentRow) {
+  for (const key of ["unit_name", "unit_number", "unit", "name"]) {
+    const value = row[key];
+    if (typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
+  }
+  return "";
+}
+
+function paymentsMatchingPeriod(rows: PaymentRow[], activePeriod: string) {
+  const activeKey = normalizeBillingPeriod(activePeriod);
+  if (!activeKey) {
+    return [];
+  }
+  return rows.filter(
+    (row) =>
+      normalizeBillingPeriod(
+        typeof row.billing_period === "string" ? row.billing_period : "",
+      ) === activeKey,
+  );
+}
+
+function isConfirmedFullPayment(row: PaymentRow) {
+  if (asPaymentStatus(row.status) !== "Paid") {
+    return false;
+  }
+  const type = asPaymentType(row.payment_type);
+  return type === "full" || type === null;
+}
+
+function isRentOnlyPayment(row: PaymentRow) {
+  const type = asPaymentType(row.payment_type);
+  if (type === "rent_only") {
+    return true;
+  }
+  return type === null && asPaymentStatus(row.status) === "Partial";
+}
+
+function isElectricityOnlyPayment(row: PaymentRow) {
+  return asPaymentType(row.payment_type) === "electricity_only";
+}
+
+/** Paid / Partial / Unpaid for one unit's payments inside a single billing period. */
+function derivePeriodPaymentStatus(rows: PaymentRow[]): PaymentStatus {
+  if (rows.length === 0) {
+    return "Unpaid";
+  }
+  const hasFull = rows.some(isConfirmedFullPayment);
+  const hasRent = rows.some(isRentOnlyPayment);
+  const hasElectricity = rows.some(isElectricityOnlyPayment);
+  if (hasFull || (hasRent && hasElectricity)) {
+    return "Paid";
+  }
+
+  const paidSum = rows.reduce((sum, row) => {
+    const status = asPaymentStatus(row.status);
+    if (status !== "Paid" && status !== "Partial") {
+      return sum;
+    }
+    return sum + collectedPaymentAmount(row);
+  }, 0);
+  const dueSum = rows.reduce(
+    (sum, row) => sum + (historyNumber(row.total_due) ?? 0),
+    0,
+  );
+  const onlyRent = hasRent && !hasElectricity;
+  const onlyElectricity = hasElectricity && !hasRent;
+  if (
+    !onlyRent &&
+    !onlyElectricity &&
+    dueSum > 0 &&
+    paidSum + 0.009 >= dueSum
+  ) {
+    return "Paid";
+  }
+  if (
+    onlyRent ||
+    onlyElectricity ||
+    (paidSum > 0 && (dueSum <= 0 || paidSum + 0.009 < dueSum))
+  ) {
+    return "Partial";
+  }
+  return "Unpaid";
+}
+
+function paymentRowText(row: PaymentRow | undefined, keys: string[]) {
+  if (!row) {
+    return "";
+  }
+  for (const key of keys) {
+    const amount = historyNumber(row[key]);
+    if (amount != null) {
+      return String(amount);
+    }
+  }
+  return "";
+}
+
+function paymentRowReceipt(row: PaymentRow | undefined) {
+  if (!row || typeof row.receipt_url !== "string" || !row.receipt_url.trim()) {
+    return null;
+  }
+  return row.receipt_url;
+}
+
+function preferredPeriodPayment(rows: PaymentRow[]) {
+  const confirmed = rows.filter(
+    (row) => asPaymentStatus(row.status) !== "Unpaid",
+  );
+  const pool = confirmed.length > 0 ? confirmed : rows;
+  return (
+    pool.find(isConfirmedFullPayment) ??
+    pool.reduce((best, row) => (rowTime(row) >= rowTime(best) ? row : best))
+  );
+}
+
+function hydrateUnitFromPeriodPayments(
+  unit: DashboardUnit,
+  rows: PaymentRow[],
+  status: "Paid" | "Partial",
+): DashboardUnit {
+  const source = preferredPeriodPayment(rows);
+  const rentRow = rows.find(isRentOnlyPayment);
+  const electricityRow = rows.find(isElectricityOnlyPayment);
+  const receipt =
+    paymentRowReceipt(source) ??
+    paymentRowReceipt(electricityRow) ??
+    paymentRowReceipt(rentRow);
+  const collected = rows.reduce((sum, row) => {
+    const rowStatus = asPaymentStatus(row.status);
+    if (rowStatus !== "Paid" && rowStatus !== "Partial") {
+      return sum;
+    }
+    return sum + collectedPaymentAmount(row);
+  }, 0);
+  const periodLabel =
+    typeof source.billing_period === "string" && source.billing_period.trim()
+      ? source.billing_period.trim()
+      : unit.billingPeriod;
+  const paymentDate =
+    typeof source.payment_date === "string" && source.payment_date
+      ? source.payment_date.slice(0, 10)
+      : "";
+
+  return {
+    ...unit,
+    paymentStatus: status,
+    paymentType: status === "Paid" ? "full" : "rent_only",
+    paymentId:
+      source.id === undefined || source.id === null ? null : String(source.id),
+    paymentMethod: asPaymentMethod(source.payment_method ?? source.method),
+    currentReading: paymentRowText(source, [
+      "current_reading",
+      "currentReading",
+      "current_kwh",
+    ]),
+    paymentDate,
+    billingPeriod: periodLabel,
+    scannedBillingPeriod: periodLabel,
+    rentPaid:
+      paymentRowText(source, ["rent_paid"]) ||
+      paymentRowText(rentRow, ["rent_paid"]),
+    electricityPaid:
+      paymentRowText(source, [
+        "electricity_charge",
+        "electricity_paid",
+        "electricity_fee",
+      ]) ||
+      paymentRowText(electricityRow, [
+        "electricity_charge",
+        "electricity_paid",
+        "electricity_fee",
+      ]),
+    amountPaid: collected > 0 ? String(collected) : "",
+    receiptUrl: receipt,
+    missingKwh: false,
+  };
+}
+
+function clearPeriodPaymentDisplay(unit: DashboardUnit): DashboardUnit {
+  return {
+    ...unit,
+    paymentStatus: "Unpaid",
+    paymentType: "full",
+    paymentId: null,
+    currentReading: "",
+    paymentDate: "",
+    scannedBillingPeriod: null,
+    rentPaid: "",
+    electricityPaid: "",
+    amountPaid: "",
+    receiptUrl: null,
+    missingKwh: false,
+  };
+}
+
+function projectUnitForPeriod(
+  unit: DashboardUnit,
+  rows: PaymentRow[],
+  viewingDraft: boolean,
+): DashboardUnit {
+  const status = derivePeriodPaymentStatus(rows);
+  // The live partial workflow (rent recorded, electricity still being entered)
+  // stays editable. Any other period hydrates from that period's payments.
+  if (
+    viewingDraft &&
+    status === "Partial" &&
+    unit.paymentStatus === "Partial"
+  ) {
+    return unit;
+  }
+  if (status === "Paid" || status === "Partial") {
+    return hydrateUnitFromPeriodPayments(unit, rows, status);
+  }
+  if (viewingDraft && unit.paymentStatus === "Unpaid") {
+    return unit;
+  }
+  return clearPeriodPaymentDisplay(unit);
+}
+
+function projectUnitsForActivePeriod(
+  unitRows: DashboardUnit[],
+  paymentRows: PaymentRow[],
+  activePeriod: string,
+  draftPeriod: string,
+): DashboardUnit[] {
+  const activeKey = normalizeBillingPeriod(activePeriod);
+  const viewingDraft =
+    activeKey !== "" && activeKey === normalizeBillingPeriod(draftPeriod);
+  const matched = paymentsMatchingPeriod(paymentRows, activePeriod);
+  const byId = new Map<string, PaymentRow[]>();
+  const byName = new Map<string, PaymentRow[]>();
+
+  for (const row of matched) {
+    const rawId = row.unit_id ?? row.unitId;
+    if (typeof rawId === "string" || typeof rawId === "number") {
+      const key = String(rawId);
+      const list = byId.get(key);
+      if (list) {
+        list.push(row);
+      } else {
+        byId.set(key, [row]);
+      }
+      continue;
+    }
+    const nameKey = normalizeUnitName(paymentUnitName(row));
+    if (!nameKey) {
+      continue;
+    }
+    const list = byName.get(nameKey);
+    if (list) {
+      list.push(row);
+    } else {
+      byName.set(nameKey, [row]);
+    }
+  }
+
+  return unitRows.map((unit) => {
+    const rows =
+      byId.get(unit.id) ?? byName.get(normalizeUnitName(unit.label)) ?? [];
+    return projectUnitForPeriod(unit, rows, viewingDraft);
+  });
+}
+
 function hasFiniteInput(value: string) {
   if (!value.trim()) {
     return false;
@@ -2409,6 +2684,8 @@ export default function Home() {
   const [isNightMode, setIsNightMode] = useState(false);
   const hasAutoAdjustedRef = useRef(false);
   const lastAutoRolloverMonthRef = useRef<string | null>(null);
+  /** Period the in-progress unit draft belongs to. Period browsing does not move it. */
+  const draftBillingPeriodRef = useRef("");
   /** Locked random suffixes for inline unit blockers — stable across keystrokes. */
   const alertSuffixCacheRef = useRef<Record<string, string>>({});
 
@@ -2930,6 +3207,7 @@ export default function Home() {
           setSharedPeriodLocal(null);
           lastAutoRolloverMonthRef.current = null;
           hasAutoAdjustedRef.current = false;
+          draftBillingPeriodRef.current = "";
           setSettingsAvailable(null);
           setSettingsHydrated(false);
           setLoading(false);
@@ -2957,6 +3235,7 @@ export default function Home() {
 
       setSettingsHydrated(false);
       hasAutoAdjustedRef.current = false;
+      draftBillingPeriodRef.current = "";
 
       const [
         settingsResult,
@@ -3056,6 +3335,7 @@ export default function Home() {
         : mappedFromDb;
       lastAutoRolloverMonthRef.current =
         sharedSettings?.lastAutoRolloverMonth ?? null;
+      draftBillingPeriodRef.current = sharedPeriod ?? "";
       setSharedPeriodLocal(sharedPeriod);
 
       const labels = new Map(mapped.map((unit) => [unit.id, unit.label]));
@@ -3765,9 +4045,24 @@ export default function Home() {
     };
   }, [sessionUserId]);
 
+  const periodUnits = useMemo(
+    () =>
+      projectUnitsForActivePeriod(
+        units,
+        allPaymentRows,
+        resolveActiveBillingPeriod(
+          units,
+          sharedBillingPeriod,
+          billingPeriodPlaceholder,
+        ),
+        draftBillingPeriodRef.current,
+      ),
+    [units, allPaymentRows, sharedBillingPeriod, billingPeriodPlaceholder],
+  );
+
   const visibleUnits = useMemo(
-    () => units.filter((item) => item.baseRent === activeTier),
-    [units, activeTier],
+    () => periodUnits.filter((item) => item.baseRent === activeTier),
+    [periodUnits, activeTier],
   );
 
   useEffect(() => {
@@ -4250,6 +4545,11 @@ export default function Home() {
       (typeof patch.currentReading === "string" &&
         patch.currentReading.trim() !== "") ||
       patch.paymentType === "rent_only";
+    draftBillingPeriodRef.current = resolveActiveBillingPeriod(
+      unitsRef.current,
+      sharedBillingPeriodRef.current,
+      billingPeriodPlaceholder,
+    );
     patchUnit(unitId, {
       ...patch,
       ...(resolvedMissingKwh ? { missingKwh: false } : {}),
@@ -4345,13 +4645,15 @@ export default function Home() {
     }
   }
 
-  const activeBillingPeriod = useMemo(() => {
-    const fromUnits = units.find((unit) => unit.billingPeriod.trim())
-      ?.billingPeriod;
-    return (
-      sharedBillingPeriod?.trim() || fromUnits?.trim() || billingPeriodPlaceholder
-    );
-  }, [billingPeriodPlaceholder, sharedBillingPeriod, units]);
+  const activeBillingPeriod = useMemo(
+    () =>
+      resolveActiveBillingPeriod(
+        units,
+        sharedBillingPeriod,
+        billingPeriodPlaceholder,
+      ),
+    [billingPeriodPlaceholder, sharedBillingPeriod, units],
+  );
 
   const remainingByUnit = useMemo(() => {
     const byUnit = new Map<string, PaymentHistoryRecord[]>();
@@ -4400,7 +4702,7 @@ export default function Home() {
     }
 
     const verified = new Set<string>();
-    for (const unit of units) {
+    for (const unit of periodUnits) {
       if (unit.paymentStatus !== "Paid") {
         continue;
       }
@@ -4414,7 +4716,7 @@ export default function Home() {
       }
     }
     return verified;
-  }, [activeBillingPeriod, allPaymentRows, units]);
+  }, [activeBillingPeriod, allPaymentRows, periodUnits]);
 
   /** A real period error: ignores verified-Paid units unless a new receipt was just scanned. */
   function hasPeriodError(item: DashboardUnit) {
@@ -4465,7 +4767,7 @@ export default function Home() {
     const flagsById = new Map<string, UnitFlags>();
     const activeKey = normalizeBillingPeriod(activeBillingPeriod);
 
-    for (const unit of units) {
+    for (const unit of periodUnits) {
       const entries = remainingByUnit.get(unit.id) ?? [];
       const unitKey = normalizeBillingPeriod(unit.billingPeriod) || activeKey;
       const currentEntries = entries.filter(
@@ -4539,41 +4841,32 @@ export default function Home() {
   }, [
     activeBillingPeriod,
     freshScanUnitIds,
+    periodUnits,
     remainingByUnit,
-    units,
     verifiedPaidUnitIds,
   ]);
 
   const needsActionUnits = useMemo(
     () =>
-      units
+        periodUnits
         .filter((unit) => (unitFlagsById.get(unit.id)?.reasons.length ?? 0) > 0)
         .sort((a, b) =>
           a.label.localeCompare(b.label, undefined, { numeric: true }),
         ),
-    [unitFlagsById, units],
+    [periodUnits, unitFlagsById],
   );
 
   const monthlyPeriodProgress = useMemo(() => {
-    const period = activeBillingPeriod.trim();
-    const activeKey = normalizeBillingPeriod(period);
-    const occupied = units.filter((unit) => unit.status === "Occupied");
-    const paidCount = occupied.filter((unit) => {
-      if (unit.paymentStatus !== "Paid") {
-        return false;
-      }
-      const unitPeriod = unit.billingPeriod.trim();
-      return !unitPeriod || !period || unitPeriod === period;
-    }).length;
-    const collected = allPaymentRows.reduce((sum, row) => {
+    const occupied = periodUnits.filter((unit) => unit.status === "Occupied");
+    const paidCount = occupied.filter(
+      (unit) => unit.paymentStatus === "Paid",
+    ).length;
+    const collected = paymentsMatchingPeriod(
+      allPaymentRows,
+      activeBillingPeriod,
+    ).reduce((sum, row) => {
       const status = asPaymentStatus(row.status);
       if (status !== "Paid" && status !== "Partial") {
-        return sum;
-      }
-      const periodKey = normalizeBillingPeriod(
-        typeof row.billing_period === "string" ? row.billing_period : "",
-      );
-      if (!activeKey || periodKey !== activeKey) {
         return sum;
       }
       return sum + collectedPaymentAmount(row);
@@ -4585,11 +4878,11 @@ export default function Home() {
       collected,
       ratio: total > 0 ? Math.min(1, paidCount / total) : 0,
     };
-  }, [activeBillingPeriod, allPaymentRows, units]);
+  }, [activeBillingPeriod, allPaymentRows, periodUnits]);
 
   const batchUnpaidMissing = useMemo<BatchMatchedUnit[]>(() => {
     const matchedIds = new Set(batchMatched.map((unit) => unit.unitId));
-    return units
+    return periodUnits
       .filter(
         (unit) =>
           unit.status === "Occupied" &&
@@ -4605,7 +4898,7 @@ export default function Home() {
       .sort((a, b) =>
         a.label.localeCompare(b.label, undefined, { numeric: true }),
       );
-  }, [batchMatched, units]);
+  }, [batchMatched, periodUnits]);
 
   function requestBillingPeriodStep(direction: "next" | "prev") {
     triggerHaptic("selection");
@@ -4667,6 +4960,7 @@ export default function Home() {
     // - NEVER delete or alter historical Payments rows
     // Only clear active Units draft fields so ledger receipt photos stay intact.
     const before = unitsRef.current;
+    draftBillingPeriodRef.current = nextPeriod;
     setSharedPeriodLocal(nextPeriod);
     if (!options?.skipSettingsWrite) {
       await writeSharedSettings({ active_billing_period: nextPeriod });
@@ -9305,7 +9599,7 @@ export default function Home() {
       <AnimatePresence>
         {pendingPaidUnitId
           ? (() => {
-              const pendingUnit = units.find(
+              const pendingUnit = periodUnits.find(
                 (unit) => unit.id === pendingPaidUnitId,
               );
               if (!pendingUnit) {
