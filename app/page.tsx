@@ -28,7 +28,6 @@ import {
   useSpring,
   useTransform,
   useVelocity,
-  type PanInfo,
   type Transition,
 } from "framer-motion";
 
@@ -101,8 +100,13 @@ const tabPanelVariants = {
   }),
 };
 
-const SWIPE_OFFSET_THRESHOLD = 65;
-const SWIPE_VELOCITY_THRESHOLD = 350;
+/** Magnifier lift and per-tab magnify spring inside the dock. */
+const DOCK_LENS_SPRING = {
+  type: "spring" as const,
+  stiffness: 380,
+  damping: 24,
+  mass: 0.7,
+};
 
 type HapticType =
   | "selection"
@@ -2589,6 +2593,12 @@ export default function Home() {
     damping: 22,
     mass: 1.05,
   });
+  const lensMaxX = useMotionValue(0);
+  // Spring overshoot is clamped so the magnifier never leaves the dock's inner track.
+  const clampedLensX = useTransform(
+    [smoothLensX, lensMaxX],
+    ([x, max]: number[]) => Math.min(Math.max(x, 0), max),
+  );
   const dockStretchXTarget = useMotionValue(1);
   const dockStretchYTarget = useMotionValue(1);
   const dockShiftXTarget = useMotionValue(0);
@@ -2629,6 +2639,10 @@ export default function Home() {
     observer.observe(node);
     dockObserverRef.current = observer;
   }, []);
+
+  useEffect(() => {
+    lensMaxX.set(Math.max(0, dockInnerWidth - dockTabWidth));
+  }, [dockInnerWidth, dockTabWidth, lensMaxX]);
 
   useEffect(() => {
     const offset = dockIndexRef.current * dockTabWidth;
@@ -2757,34 +2771,6 @@ export default function Home() {
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
   }
-
-  function handleTabSwipeEnd(_event: unknown, info: PanInfo) {
-    const index = DASHBOARD_TAB_ORDER.indexOf(activeTab);
-    const goNext =
-      info.offset.x < -SWIPE_OFFSET_THRESHOLD ||
-      info.velocity.x < -SWIPE_VELOCITY_THRESHOLD;
-    const goPrevious =
-      info.offset.x > SWIPE_OFFSET_THRESHOLD ||
-      info.velocity.x > SWIPE_VELOCITY_THRESHOLD;
-    if (goNext && index < DASHBOARD_TAB_ORDER.length - 1) {
-      triggerHaptic("selection");
-      setTabDirection(1);
-      setActiveTab(DASHBOARD_TAB_ORDER[index + 1]);
-    } else if (goPrevious && index > 0) {
-      triggerHaptic("selection");
-      setTabDirection(-1);
-      setActiveTab(DASHBOARD_TAB_ORDER[index - 1]);
-    }
-  }
-
-  const tabPanelDragProps = {
-    drag: "x" as const,
-    dragDirectionLock: true,
-    dragConstraints: { left: 0, right: 0 },
-    dragElastic: 0.35,
-    dragTransition: { bounceStiffness: 240, bounceDamping: 21 },
-    onDragEnd: handleTabSwipeEnd,
-  };
 
   const hasValidElectricityRate =
     electricityRateInput !== "" &&
@@ -7185,7 +7171,6 @@ export default function Home() {
               key="tab-units"
               custom={tabDirection}
               variants={tabPanelVariants}
-              {...tabPanelDragProps}
               initial={reduceMotion ? false : "enter"}
               animate="center"
               exit={reduceMotion ? undefined : "exit"}
@@ -7912,7 +7897,6 @@ export default function Home() {
               key="tab-expenses"
               custom={tabDirection}
               variants={tabPanelVariants}
-              {...tabPanelDragProps}
               initial={reduceMotion ? false : "enter"}
               animate="center"
               exit={reduceMotion ? undefined : "exit"}
@@ -8056,7 +8040,6 @@ export default function Home() {
               key="tab-ledger"
               custom={tabDirection}
               variants={tabPanelVariants}
-              {...tabPanelDragProps}
               initial={reduceMotion ? false : "enter"}
               animate="center"
               exit={reduceMotion ? undefined : "exit"}
@@ -8439,36 +8422,58 @@ export default function Home() {
             dockTabs.length === 2 ? "grid-cols-2" : "grid-cols-3"
           } rounded-full p-1.5 ${
             isNightMode
-              ? "border border-white/20 bg-[#1C1C1E]/60 shadow-[0_16px_40px_rgba(0,0,0,0.6),inset_0_1px_1px_rgba(255,255,255,0.2)] backdrop-blur-2xl backdrop-saturate-150"
-              : "border border-white/80 bg-white/60 shadow-[0_12px_32px_rgba(0,0,0,0.12),inset_0_1px_1px_rgba(255,255,255,0.95)] backdrop-blur-2xl backdrop-saturate-150"
+              ? "border border-white/15 bg-zinc-900/35 shadow-[0_16px_40px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-2xl backdrop-saturate-150"
+              : "border border-white/30 bg-white/35 shadow-[0_12px_32px_rgba(0,0,0,0.12),inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-2xl backdrop-saturate-150"
           }`}
         >
-          <motion.div
+          <div
             aria-hidden="true"
-            initial={false}
-            animate={{
-              scale: isDraggingDock ? 1.08 : 1,
-              scaleX: isDraggingDock ? 1.06 : 1,
-            }}
-            transition={APPLE_SNAPPY}
-            style={{
-              x: smoothLensX,
-              width: `calc((100% - ${DOCK_PADDING_PX * 2}px) / ${dockTabs.length})`,
-            }}
-            className="pointer-events-none absolute bottom-1.5 left-1.5 top-1.5 z-0"
+            className="pointer-events-none absolute inset-0 z-0 overflow-hidden rounded-full"
           >
             <motion.div
+              initial={false}
+              animate={{ scale: isDraggingDock ? 1.06 : 1 }}
+              transition={DOCK_LENS_SPRING}
               style={{
-                scaleX: lensVelocityStretchX,
-                scaleY: lensVelocityStretchY,
+                x: clampedLensX,
+                width: `calc((100% - ${DOCK_PADDING_PX * 2}px) / ${dockTabs.length})`,
               }}
-              className={`h-full w-full rounded-full border backdrop-blur-md ${
-                isNightMode
-                  ? "border-white/40 bg-white/25 shadow-[0_8px_24px_rgba(0,0,0,0.35),inset_0_1px_2px_rgba(255,255,255,0.45)]"
-                  : "border-white bg-white/90 shadow-[0_8px_24px_rgba(0,0,0,0.14),inset_0_1px_2px_rgba(255,255,255,1)]"
-              }`}
-            />
-          </motion.div>
+              className="absolute bottom-1.5 left-1.5 top-1.5"
+            >
+              <motion.div
+                style={{
+                  scaleX: lensVelocityStretchX,
+                  scaleY: lensVelocityStretchY,
+                }}
+                className={`relative h-full w-full overflow-hidden rounded-full border backdrop-blur-md ${
+                  isNightMode
+                    ? "border-white/40 bg-white/25 shadow-[0_8px_24px_rgba(0,0,0,0.35),inset_0_1px_2px_rgba(255,255,255,0.45)]"
+                    : "border-white bg-white/90 shadow-[0_8px_24px_rgba(0,0,0,0.14),inset_0_1px_2px_rgba(255,255,255,1)]"
+                }`}
+              >
+                <motion.span
+                  initial={false}
+                  animate={{ opacity: isDraggingDock ? 1 : 0 }}
+                  transition={DOCK_LENS_SPRING}
+                  className={`absolute inset-0 rounded-full border-2 ${
+                    isNightMode
+                      ? "border-white/80 shadow-[inset_0_0_12px_rgba(255,255,255,0.35),0_0_14px_rgba(255,255,255,0.3)]"
+                      : "border-white shadow-[inset_0_0_10px_rgba(255,255,255,1),0_0_12px_rgba(255,255,255,0.9)]"
+                  }`}
+                />
+                <motion.span
+                  initial={false}
+                  animate={{ opacity: isDraggingDock ? 1 : 0 }}
+                  transition={DOCK_LENS_SPRING}
+                  className={`absolute inset-0 rounded-full ${
+                    isNightMode
+                      ? "bg-[radial-gradient(ellipse_at_50%_15%,rgba(255,255,255,0.45),rgba(255,255,255,0)_65%)]"
+                      : "bg-[radial-gradient(ellipse_at_50%_15%,rgba(255,255,255,1),rgba(255,255,255,0)_65%)]"
+                  }`}
+                />
+              </motion.div>
+            </motion.div>
+          </div>
           {dockTabs.map((tab) => {
             const selected = activeTab === tab.id;
             return (
@@ -8498,10 +8503,10 @@ export default function Home() {
                 <span className="relative z-10 flex flex-col items-center gap-0.5">
                   <motion.div
                     animate={{
-                      scale: selected ? 1.1 : 0.96,
+                      scale: selected ? 1.14 : 1,
                       y: selected ? -1.5 : 0,
                     }}
-                    transition={APPLE_SNAPPY}
+                    transition={DOCK_LENS_SPRING}
                   >
                     {tab.id === "units" ? (
                       <svg
@@ -8561,10 +8566,10 @@ export default function Home() {
                   </motion.div>
                   <motion.span
                     animate={{
-                      scale: selected ? 1.1 : 0.96,
+                      scale: selected ? 1.14 : 1,
                       y: selected ? -1.5 : 0,
                     }}
-                    transition={APPLE_SNAPPY}
+                    transition={DOCK_LENS_SPRING}
                     className="text-[10px] font-medium leading-none"
                   >
                     {tab.label}
